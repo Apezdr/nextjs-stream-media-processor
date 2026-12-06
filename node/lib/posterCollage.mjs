@@ -147,11 +147,10 @@ export async function collageInputs(basePath, { fs = fsPromises } = {}) {
  * @param {Function} opts.runPython - lib/processRunner.mjs runPython
  * @param {Object} opts.logger - The collage job's logger
  * @param {NodeJS.ProcessEnv} [opts.env] - The environment the script gets (and the switch is read from)
- * @param {Object} [opts.runOptions] - Passed on to runPython (logFile, debug)
  * @param {{ fs?: typeof fsPromises }} [opts.deps]
  * @returns {Promise<'disabled'|'skipped'|'built'>}
  */
-export async function runPosterCollage({ basePath, scriptPath, runPython, logger, env = process.env, runOptions = {}, deps = {} }) {
+export async function runPosterCollage({ basePath, scriptPath, runPython, logger, env = process.env, deps = {} }) {
   if (!isPosterCollageEnabled(env)) {
     logger.debug?.(`Poster collage is turned off (POSTER_COLLAGE_ENABLED=${env.POSTER_COLLAGE_ENABLED}); ${POSTER_COLLAGE_FILE} is left as it is`);
     return 'disabled';
@@ -169,15 +168,15 @@ export async function runPosterCollage({ basePath, scriptPath, runPython, logger
   delete scriptEnv[POSTER_COLLAGE_INPUTS_ENV];
   if (selection.mode === 'declared') scriptEnv[POSTER_COLLAGE_INPUTS_ENV] = JSON.stringify(selection.inputs);
   logger.info(
-    `Running generate_poster_collage.py: ${selection.mode === 'declared' ? `the ${selection.inputs.length} input(s) the library credits name` : 'every poster'}${runOptions.debug ? ' (debug)' : ''}`
+    `Running generate_poster_collage.py: ${selection.mode === 'declared' ? `the ${selection.inputs.length} input(s) the library credits name` : 'every poster'}`
   );
 
+  // What the script prints goes to this job's logger, in debug mode too
   await runPython({
     scriptPath,
     args: [],
     label: 'GeneratePosterCollage',
     logger,
-    ...runOptions,
     env: scriptEnv,
   });
   return 'built';

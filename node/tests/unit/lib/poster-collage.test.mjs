@@ -98,7 +98,7 @@ describe('runPosterCollage', () => {
   const logger = { info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() };
   const runPython = jest.fn(async () => {});
   const run = (env = {}) =>
-    runPosterCollage({ basePath: root, scriptPath: '/scripts/generate_poster_collage.py', runPython, logger, env, runOptions: { debug: false } });
+    runPosterCollage({ basePath: root, scriptPath: '/scripts/generate_poster_collage.py', runPython, logger, env });
 
   beforeEach(() => jest.clearAllMocks());
 
@@ -111,11 +111,19 @@ describe('runPosterCollage', () => {
 
   it('runs the script with every poster when the library has no credits, never with an inherited input list', async () => {
     expect(await run({ [POSTER_COLLAGE_INPUTS_ENV]: '["movies/Zulu/poster.jpg"]', KEEP: 'me' })).toBe('built');
-    const [{ env, scriptPath, debug }] = runPython.mock.calls[0];
+    const [{ env, scriptPath }] = runPython.mock.calls[0];
     expect(scriptPath).toBe('/scripts/generate_poster_collage.py');
     expect(env).not.toHaveProperty(POSTER_COLLAGE_INPUTS_ENV);
     expect(env.KEEP).toBe('me');
-    expect(debug).toBe(false);
+  });
+
+  it('hands the runner the script, its label, the logger and the environment, and no log file, in debug mode too', async () => {
+    expect(await run({ DEBUG: 'true' })).toBe('built');
+    const [options] = runPython.mock.calls[0];
+    expect(Object.keys(options).sort()).toEqual(['args', 'env', 'label', 'logger', 'scriptPath']);
+    expect(options.label).toBe('GeneratePosterCollage');
+    expect(options.logger).toBe(logger);
+    expect(logger.info).toHaveBeenCalledWith('Running generate_poster_collage.py: every poster');
   });
 
   it('runs the script with the inputs the credits name', async () => {
@@ -151,5 +159,11 @@ describe('app.mjs', () => {
     expect(code).toMatch(/scriptPath: generatePosterCollageScript,/);
     // Both triggers call the one function
     expect(code.match(/(?<!function )runGeneratePosterCollage\(\)/g)).toHaveLength(2);
+  });
+
+  it('gives the collage no log file of its own: what the script prints stays in the log', () => {
+    const body = code.slice(code.indexOf('async function runGeneratePosterCollage'));
+    expect(body.slice(0, body.indexOf('\n}'))).not.toMatch(/logFile|runOptions|isDebugMode/);
+    expect(code).not.toMatch(/LOG_PATH|cron\.log/);
   });
 });
