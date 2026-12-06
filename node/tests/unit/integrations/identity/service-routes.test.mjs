@@ -474,6 +474,73 @@ describe('identity job and change detector', () => {
     await fs.rm(showDir, { recursive: true, force: true });
   });
 
+  it('a lookup that fails, or finds several entries, writes nothing: the pin stays, the report says why, the log says it once', async () => {
+    const showDir = join(basePath, 'tv', 'The Wayfinders');
+    const configPath = join(showDir, 'tmdb.config');
+    await fs.mkdir(showDir, { recursive: true });
+    await saveTmdbConfig(configPath, { tmdb_id: 251234, tmdb_id_source: 'sonarr' });
+    const pinnedAt = (await fs.stat(configPath)).mtimeMs;
+    const sonarrItems = [
+      { id: 1, title: 'The Wayfinders', year: 2025, path: '/processed_tv/The Wayfinders', tvdbId: 470313, tmdbId: 0, imdbId: 'tt29712397', status: 'continuing', monitored: true, statistics: { episodeFileCount: 6 } },
+    ];
+    const logger = { info: jest.fn(), debug: jest.fn(), warn: jest.fn(), error: jest.fn() };
+    let answer = { tmdbId: 251234, via: 'imdb' };
+    const svc = createIdentityService({
+      env: { SONARR_URL: 'http://sonarr:8989', SONARR_API_KEY: 'k' },
+      basePath,
+      logger,
+      fetchImpl: async (url) => (new URL(url).pathname === '/api/v3/series'
+        ? { ok: true, status: 200, json: async () => sonarrItems }
+        : { ok: false, status: 404, json: async () => ({}) }),
+      resolveExternalId: async () => answer,
+      intervalMs: 0,
+    });
+    const row = (report) => report.managedUnidentified.items[0];
+
+    const good = await svc.reconcileForTick({ reason: 'scan-tick' });
+    expect(good.totals).toMatchObject({ keep: 1, write: 0, managedUnidentified: 0 });
+
+    // TMDB stops answering. The job is unforced, and it must not read this
+    // pull as "nothing changed": the id it had a minute ago is now unknown.
+    answer = { tmdbId: null, reason: 'lookup-failed', via: 'imdb', error: 'TMDB API request failed after 3 retries' };
+    const down = await svc.reconcileForTick({ reason: 'identity-tick' });
+    expect(down.unchanged).toBe(false);
+    expect(down.totals).toMatchObject({ write: 0, stamp: 0, keep: 0, conflict: 0, managedUnidentified: 1, unmanaged: 0 });
+    expect(row(down)).toMatchObject({
+      libraryRelativePath: 'tv/The Wayfinders',
+      localPin: { tmdbId: 251234, source: 'sonarr' },
+      unresolved: { reason: 'lookup-failed', via: 'imdb', error: 'TMDB API request failed after 3 retries' },
+    });
+    // Still down a minute later: the same state, so the job only checks.
+    expect((await svc.reconcileForTick({ reason: 'identity-tick' })).unchanged).toBe(true);
+
+    // TMDB answers again, now with two entries under the id.
+    answer = { tmdbId: null, reason: 'ambiguous', via: 'imdb', candidates: [999, 251234] };
+    const twice = await svc.reconcileForTick({ reason: 'identity-tick' });
+    expect(twice.unchanged).toBe(false);
+    expect(twice.totals).toMatchObject({ write: 0, managedUnidentified: 1 });
+    expect(row(twice).unresolved).toEqual({ reason: 'ambiguous', via: 'imdb', candidates: [999, 251234] });
+    await svc.reconcileForTick({ reason: 'scan-tick' });
+    await svc.reconcileForTick({ reason: 'identity-tick' });
+
+    // And back to one: an ordinary claim again, which agrees with the pin.
+    answer = { tmdbId: 251234, via: 'imdb' };
+    const back = await svc.reconcileForTick({ reason: 'identity-tick' });
+    expect(back.totals).toMatchObject({ keep: 1, write: 0, managedUnidentified: 0 });
+
+    // Through all of it nothing was written.
+    expect(await loadTmdbConfig(configPath)).toMatchObject({ tmdb_id: 251234, tmdb_id_source: 'sonarr' });
+    expect((await fs.stat(configPath)).mtimeMs).toBe(pinnedAt);
+
+    // Seven pulls; each state was said once.
+    const warned = logger.warn.mock.calls.map(([message]) => message);
+    expect(warned.filter((message) => /TMDB find by imdb tt29712397 failed/.test(message))).toHaveLength(1);
+    expect(warned.filter((message) => /TMDB has 2 entries/.test(message))).toHaveLength(1);
+    expect(warned).toHaveLength(2);
+    expect(logger.error).not.toHaveBeenCalled();
+    await fs.rm(showDir, { recursive: true, force: true });
+  });
+
   it('with the job off, staleAfterMs falls back to three scan ticks and start() is a no-op', () => {
     const off = createIdentityService({
       env: { RADARR_URL: 'http://radarr:7878', RADARR_API_KEY: 'k', IDENTITY_RECONCILE_INTERVAL_SECONDS: '0' },

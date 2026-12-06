@@ -70,20 +70,48 @@ lookup, cached for a day — and on a hit the claim becomes an ordinary one
 (`resolvedVia` says how). Radarr items and future providers get the same
 treatment.
 
+The lookup has one rule, the same for a movie and a series. A source is asked
+only when the one before it answered that TMDB has no entry; the first source
+with anything else to say settles the pull.
+
+| TMDB's answer for the id | What the resolver does |
+|---|---|
+| one entry | the claim takes that id |
+| no entry, or TMDB's own 404 for the id | a miss; the next source is asked |
+| several entries | none is taken; the claim stays unidentified until one is pinned by hand |
+| the lookup failed, or the answer is not a `/find` result | unknown this pull; the next source is not asked, and the next pull asks again |
+
+Several entries are never narrowed to the first one, because the order of
+TMDB's list would then be choosing the title. A failed lookup never falls
+through to the next source, because the two can name different entries: the
+pin would follow whichever lookup happened to work that minute and flip back
+on the next, and each flip is a full repull of the title. Either way the claim
+stays unidentified, so nothing is written and the folder keeps the pin it has,
+and it carries `unresolved`: `{ reason: 'ambiguous', via, candidates }` or
+`{ reason: 'lookup-failed', via, error }`. A claim TMDB simply has no entry
+for carries `unresolved: null`.
+
 The provider goes on reporting the title without an id, so every pull (the
 job's, once a minute, and each scan tick's) resolves it again from the cache.
 The log says so once: `identity: resolved <path> to TMDB <id> via <source>
 (<provider>)` is written at info when the answer appears or changes, and at
 debug on the pulls that only find it again. The count of titles TMDB cannot
-resolve either follows the same rule, keyed on which titles they are. The
-service keeps that memory for the life of the process, so the lines appear
-once more after a restart; a failed pull forgets nothing.
+resolve either follows the same rule, keyed on which titles they are. So do
+the two that need a look, at warn: `identity: TMDB has <n> entries for <path>
+by its <source> id <id> (<candidates>)` and `identity: TMDB find by <source>
+<id> failed for <path>`. A lookup that works again shows as the `resolved`
+line, so the log has both ends of an outage. The service keeps that memory for
+the life of the process, so the lines appear once more after a restart; a
+failed pull forgets nothing.
 
 What TMDB cannot resolve either is kept apart in the index and reported
 under `managedUnidentified` — the folder, the provider, its external ids, the
-availability fields, and `localPin` (whatever the folder's own `tmdb.config`
-holds) — never under `unmanaged`. The precedence rule has nothing to act on,
-so nothing is written. An unidentified claim with no folder on disk is an
+availability fields, `localPin` (whatever the folder's own `tmdb.config`
+holds), and `unresolved` (null when TMDB has no entry; otherwise the reason
+above, with the candidates to choose from when there are several) — never
+under `unmanaged`. The reason is part of the change-detector fingerprint (the
+error text of a failed lookup is not), so the report is rebuilt when it
+changes. The precedence rule has nothing to act on, so nothing is written. An unidentified claim with no folder on disk is an
 ordinary provider-only row with `tmdbId: null` and `externalIds` attached.
 
 ## Provider-side facts on report rows

@@ -13,7 +13,10 @@
  * id resolver (TMDB /find, an exact lookup); on a hit the claim becomes an
  * ordinary one, otherwise it is kept apart in `unidentifiedByPath` so the
  * reconciler can report the folder as managed-but-unidentified rather than
- * unmanaged.
+ * unmanaged. The resolver has two answers that are neither an id nor a miss:
+ * TMDB holds several entries for the id, or the lookup failed. Either way
+ * the claim stays unidentified for this build, so nothing is written for it,
+ * and `claim.unresolved` says which it was.
  *
  * Each provider's list is also fingerprinted as it arrives, over exactly the
  * fields a reconcile can act on. The service compares the combined
@@ -23,12 +26,15 @@
  * A quiet minute is quiet in the log too. A provider goes on reporting a
  * title without a TMDB id, so every build resolves it again and would say so
  * again. The caller's `announced` map remembers what was said: a resolution,
- * and the count of titles TMDB cannot resolve either, are logged at info when
- * they appear or change and at debug when a build only finds them again.
+ * a title with several TMDB entries, a lookup that failed, and the count of
+ * titles left without an id are logged when they appear or change (info, or
+ * warn for the two that need a look) and at debug when a build only finds
+ * them again.
  */
 
 import { createHash } from 'crypto';
 import { isIdentified } from './provider.mjs';
+import { UNRESOLVED_REASONS } from './external-id-resolver.mjs';
 
 function externalIdKey(claim) {
   const ids = claim.externalIds ?? {};
@@ -36,10 +42,24 @@ function externalIdKey(claim) {
 }
 
 /**
+ * Why the resolver gave no id, as it reads in a fingerprint. The candidates
+ * are part of it; a failed lookup's error text is not, so an outage that
+ * words itself differently on each pull stays one state.
+ */
+function unresolvedKey(claim) {
+  const unresolved = claim.unresolved;
+  if (!unresolved) return '';
+  const candidates = unresolved.candidates ? `:${unresolved.candidates.join('+')}` : '';
+  return `:${unresolved.reason}:${unresolved.via}${candidates}`;
+}
+
+/**
  * Stable hash of what a reconcile would see, plus `released`, which flips
  * once per title on release day and changes what a provider-only row means.
  * An unidentified claim contributes its external ids where the TMDB id
- * would be, so a resolution appearing changes the fingerprint.
+ * would be, so a resolution appearing changes the fingerprint; so does the
+ * reason it has none (several entries, a failed lookup), which is what its
+ * report row says.
  * Fields outside the tuple (monitored, arrStatus, quality profile, title
  * casing, …) deliberately do not move it.
  * @param {import('./provider.mjs').IdentityClaim[]} claims
@@ -48,7 +68,7 @@ function externalIdKey(claim) {
 export function fingerprintClaims(claims) {
   const lines = claims
     .map((c) => {
-      const id = isIdentified(c) ? String(c.tmdbId) : `ext:${externalIdKey(c)}`;
+      const id = isIdentified(c) ? String(c.tmdbId) : `ext:${externalIdKey(c)}${unresolvedKey(c)}`;
       return `${c.providerPath ?? c.libraryRelativePath}\t${id}\t${c.hasFile}\t${c.released ?? null}`;
     })
     .sort();
@@ -201,8 +221,10 @@ export class IdentityIndex {
  * @param {import('./provider.mjs').IdentityProvider[]} providers
  * @param {Object} [options]
  * @param {Object} [options.logger]
- * @param {(claim: Object) => Promise<{tmdbId: number, via: string}|null>} [options.resolveExternalId]
- *   fills tmdbId on unidentified claims; null = no resolution attempted
+ * @param {ReturnType<typeof import('./external-id-resolver.mjs').createExternalIdResolver>} [options.resolveExternalId]
+ *   fills tmdbId on unidentified claims; null = no resolution attempted. Its
+ *   answer is an id, null for "TMDB has no entry", or one of the two reasons
+ *   in UNRESOLVED_REASONS; anything else is a bug and fails the build
  * @param {Map<string, Map<string, string>>} [options.announced]
  *   what earlier builds logged about each provider's titles without a TMDB
  *   id; the caller keeps it from one build to the next, and this build
@@ -251,17 +273,17 @@ export async function buildIdentityIndex(providers, { logger = null, resolveExte
     const { claims, durationMs, at } = result;
 
     // What this pull finds about the provider's titles without a TMDB id,
-    // by subject. Info when the subject is new or its state changed since the
-    // provider's last good pull, debug when the pull only finds it again.
-    // `raised` replaces the provider's memory below, so a subject this pull
-    // no longer raises is forgotten and is news if it comes back; a failed
-    // pull never gets here and forgets nothing.
+    // by subject. Logged at `level` when the subject is new or its state
+    // changed since the provider's last good pull, at debug when the pull
+    // only finds it again. `raised` replaces the provider's memory below, so
+    // a subject this pull no longer raises is forgotten and is news if it
+    // comes back; a failed pull never gets here and forgets nothing.
     const before = announced.get(provider.name) ?? new Map();
     const raised = new Map();
-    const announce = (subject, state, message) => {
+    const announce = (subject, state, message, level = 'info') => {
       raised.set(subject, state);
       if (before.get(subject) === state) logger?.debug(message);
-      else logger?.info(message);
+      else logger?.[level](message);
     };
 
     // Resolve external-id-only claims before merging or fingerprinting, so
@@ -270,16 +292,42 @@ export async function buildIdentityIndex(providers, { logger = null, resolveExte
     if (resolveExternalId) {
       for (const claim of claims) {
         if (isIdentified(claim)) continue;
-        const hit = await resolveExternalId(claim);
-        if (hit && Number.isInteger(hit.tmdbId) && hit.tmdbId > 0) {
-          claim.tmdbId = hit.tmdbId;
-          claim.resolvedVia = hit.via ?? null;
+        const answer = await resolveExternalId(claim);
+        const where = claim.libraryRelativePath;
+        if (answer === null || answer === undefined) continue; // TMDB has no entry for its ids
+
+        if (Number.isInteger(answer.tmdbId) && answer.tmdbId > 0) {
+          claim.tmdbId = answer.tmdbId;
+          claim.resolvedVia = answer.via ?? null;
           resolved++;
           announce(
-            `resolved ${claim.libraryRelativePath}`,
+            `resolved ${where}`,
             `${claim.tmdbId} via ${claim.resolvedVia}`,
-            `identity: resolved ${claim.libraryRelativePath} to TMDB ${claim.tmdbId} via ${claim.resolvedVia} (${provider.name})`
+            `identity: resolved ${where} to TMDB ${claim.tmdbId} via ${claim.resolvedVia} (${provider.name})`
           );
+        } else if (answer.reason === UNRESOLVED_REASONS.AMBIGUOUS && Array.isArray(answer.candidates) && answer.candidates.length > 1) {
+          // Several entries for one id: none is taken. The claim stays
+          // unidentified, so the reconciler writes nothing and reports it.
+          const candidates = [...answer.candidates];
+          claim.unresolved = { reason: answer.reason, via: answer.via, candidates };
+          announce(
+            `ambiguous ${where}`,
+            `${answer.via}: ${candidates.join(', ')}`,
+            `identity: TMDB has ${candidates.length} entries for ${where} by its ${answer.via} id ${claim.externalIds?.[answer.via]} (${candidates.join(', ')}); none is taken, and it stays unidentified until one is pinned by hand (${provider.name})`,
+            'warn'
+          );
+        } else if (answer.reason === UNRESOLVED_REASONS.LOOKUP_FAILED) {
+          // Unknown this pull, which is not "TMDB has no entry": nothing is
+          // written, and the next pull asks again.
+          claim.unresolved = { reason: answer.reason, via: answer.via, error: answer.error ?? null };
+          announce(
+            `lookup-failed ${where}`,
+            `${answer.via}: ${answer.error}`,
+            `identity: TMDB find by ${answer.via} ${claim.externalIds?.[answer.via]} failed for ${where}: ${answer.error}; its id is unknown this pull, nothing is written, and the next pull asks again (${provider.name})`,
+            'warn'
+          );
+        } else {
+          throw new Error(`identity: the external id resolver gave an answer the index builder does not know for ${where}: ${JSON.stringify(answer)}`);
         }
       }
     }
