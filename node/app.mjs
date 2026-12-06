@@ -75,9 +75,6 @@ const __dirname = dirname(__filename); // Get __dirname
 const app = express();
 // First, so every route's span and http.server.request.duration carry its http.route
 app.use(httpRouteMiddleware());
-const LOG_FILE = process.env.LOG_PATH
-  ? join(process.env.LOG_PATH, "cron.log")
-  : "/var/log/cron.log";
 // Define the base path to the tv/movie folders
 const BASE_PATH = process.env.BASE_PATH
   ? process.env.BASE_PATH
@@ -660,10 +657,6 @@ async function runGeneratePosterCollage() {
     scriptPath: generatePosterCollageScript,
     runPython,
     logger: posterLogger,
-    runOptions: {
-      logFile: LOG_FILE,              // cron.log, written only in debug mode
-      debug: isDebugMode,             // redirect to file when true
-    },
     env: {
       ...process.env,
       DEBUG: process.env.DEBUG,

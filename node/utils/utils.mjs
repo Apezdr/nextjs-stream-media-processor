@@ -11,7 +11,6 @@ import PQueue from 'p-queue';
 import { generateBlurhash } from './blurhashNative.mjs';
 import { sidecarBlurhashSizeForFilename } from './blurhashSizePolicy.mjs';
 const logger = createCategoryLogger('utility');
-//const LOG_FILE = process.env.LOG_PATH ? join(process.env.LOG_PATH, 'blurhash.log') : '/var/log/blurhash.log';
 
 // Simple AVIF Configuration
 const ENABLE_AVIF_CONVERSION = process.env.ENABLE_AVIF_CONVERSION !== 'false'; // Default: enabled
