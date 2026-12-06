@@ -114,7 +114,7 @@ export function createIdentityService({
   const enabled = providers.length > 0;
   const reconcileIntervalMs = intervalMs ?? parseReconcileIntervalMs(env.IDENTITY_RECONCILE_INTERVAL_SECONDS, logger);
   const staleAfterMs = STALE_FACTOR * (reconcileIntervalMs || SCAN_TICK_MS);
-  const resolver = resolveExternalId === undefined ? createExternalIdResolver({ logger }) : resolveExternalId;
+  const resolver = resolveExternalId === undefined ? createExternalIdResolver() : resolveExternalId;
 
   let lastReport = null;
   let lastIndex = null;

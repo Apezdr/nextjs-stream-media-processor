@@ -209,6 +209,7 @@ describe('reconcileIdentities', () => {
         monitored: true,
         art: { poster: 'https://artworks.thetvdb.com/banners/wf.jpg', backdrop: null },
         localPin: { tmdbId: 123456, source: 'auto' },
+        unresolved: null, // TMDB has no entry: a miss, not one of the two reasons below
       }),
     ]);
     expect(report.unmanaged.items).not.toContain('tv/The Wayfinders');
@@ -228,6 +229,47 @@ describe('reconcileIdentities', () => {
     expect(result).toMatchObject({ outcome: 'unidentified' });
     expect(result.localPin?.tmdbId ?? null).toBeNull();
     await expect(fs.access(join(tvDir('Unpinned Show'), 'tmdb.config'))).rejects.toBeDefined();
+  });
+
+  it('an id TMDB could not settle is reported with the reason, and the pin on disk is left exactly as it was', async () => {
+    // Two folders the provider carries without a TMDB id, each with a pin an
+    // earlier pull wrote. For one, TMDB now holds two entries under its IMDb
+    // id; for the other, the lookup failed.
+    await makeTitle(tvDir('Twice Listed'), { tmdb_id: 999, tmdb_id_source: 'sonarr' });
+    await makeTitle(tvDir('Lookup Down'), { tmdb_id: 4242, tmdb_id_source: 'sonarr' });
+    const resolveExternalId = async (claim) => (claim.libraryRelativePath === 'tv/Twice Listed'
+      ? { tmdbId: null, reason: 'ambiguous', via: 'imdb', candidates: [999, 251234] }
+      : { tmdbId: null, reason: 'lookup-failed', via: 'imdb', error: 'HTTP 503' });
+    const index = await buildIdentityIndex([
+      new FakeProvider('sonarr', 'tv', [
+        { folder: 'Twice Listed', tmdbId: null, externalIds: { imdb: 'tt0000010' } },
+        { folder: 'Lookup Down', tmdbId: null, externalIds: { imdb: 'tt0000011' } },
+      ]),
+    ], { resolveExternalId });
+    const configs = [join(tvDir('Twice Listed'), 'tmdb.config'), join(tvDir('Lookup Down'), 'tmdb.config')];
+    const before = await Promise.all(configs.map(mtime));
+
+    const report = await reconcileIdentities({ index, basePath, unsourcedPinTreatment: 'manual' });
+
+    expect(report.totals).toMatchObject({ claimed: 0, managedUnidentified: 2, write: 0, stamp: 0, conflict: 0, errors: 0 });
+    const rows = Object.fromEntries(report.managedUnidentified.items.map((row) => [row.libraryRelativePath, row]));
+    expect(rows['tv/Twice Listed']).toMatchObject({
+      localPin: { tmdbId: 999, source: 'sonarr' },
+      unresolved: { reason: 'ambiguous', via: 'imdb', candidates: [999, 251234] },
+    });
+    expect(rows['tv/Lookup Down']).toMatchObject({
+      localPin: { tmdbId: 4242, source: 'sonarr' },
+      unresolved: { reason: 'lookup-failed', via: 'imdb', error: 'HTTP 503' },
+    });
+    // Known folders, so never listed as unmanaged.
+    expect(report.unmanaged.items).not.toContain('tv/Twice Listed');
+    expect(report.unmanaged.items).not.toContain('tv/Lookup Down');
+    // Nothing was offered to the precedence rule: same id, same provenance, same mtime.
+    expect(await loadTmdbConfig(configs[0])).toMatchObject({ tmdb_id: 999, tmdb_id_source: 'sonarr' });
+    expect(await loadTmdbConfig(configs[1])).toMatchObject({ tmdb_id: 4242, tmdb_id_source: 'sonarr' });
+    expect(await Promise.all(configs.map(mtime))).toEqual(before);
+    await fs.rm(tvDir('Twice Listed'), { recursive: true, force: true });
+    await fs.rm(tvDir('Lookup Down'), { recursive: true, force: true });
   });
 
   it('a claim without availability fields yields null on the provider-only row, never false', async () => {

@@ -434,33 +434,47 @@ export const EXTERNAL_ID_SOURCES = Object.freeze({
 });
 
 /**
- * Pick the TMDB id out of a /find response for the wanted media type.
- * Exported for unit tests. Pure.
+ * The TMDB ids a /find response holds for the wanted media type: every
+ * distinct id, ascending. Exported for unit tests. Pure.
+ *
+ * An empty list is TMDB's answer that it has no entry. A response with no
+ * list for the type, or with an entry that carries no usable id, is not that
+ * answer: it reads as null, so a caller can tell "none" from "cannot say".
  * @param {Object} data - /find response ({ movie_results, tv_results, ... })
  * @param {string} type - 'movie' or 'tv'
- * @returns {number|null}
+ * @returns {number[]|null}
  */
-export function pickFindResult(data, type) {
+export function pickFindResults(data, type) {
   const list = type === "tv" ? data?.tv_results : data?.movie_results;
-  const first = Array.isArray(list) ? list[0] : null;
-  return Number.isInteger(first?.id) && first.id > 0 ? first.id : null;
+  if (!Array.isArray(list)) return null;
+  const ids = new Set();
+  for (const entry of list) {
+    if (!Number.isInteger(entry?.id) || entry.id <= 0) return null;
+    ids.add(entry.id);
+  }
+  return [...ids].sort((a, b) => a - b);
 }
 
 /**
- * Map an IMDb or TVDB id to a TMDB id — an exact lookup, unlike the name
- * search. Used by the identity providers when a manager (Sonarr, mostly)
- * knows a title's external ids but carries no TMDB id for it.
+ * Every TMDB entry of the wanted type an IMDb or TVDB id maps to — an exact
+ * lookup, unlike the name search. Used by the identity providers when a
+ * manager (Sonarr, mostly) knows a title's external ids but carries no TMDB
+ * id for it.
  *
- * A miss (no mapping on TMDB's side yet) is a normal, cacheable answer, so
- * the cache TTL is short: one request per unresolved title per day, and a
- * mapping that appears upstream is seen within a day.
+ * An external id names one title, so one id is the answer. None (no mapping
+ * on TMDB's side yet, or TMDB's own 404 for the id) is a normal, cacheable
+ * miss, so the cache TTL is short: one request per unresolved title per day,
+ * and a mapping that appears upstream is seen within a day. Several are
+ * returned as they are and never narrowed to one here: which of them the
+ * title is, is not something this lookup knows.
  *
  * @param {'imdb'|'tvdb'} source - Which external id `externalId` is
  * @param {string|number} externalId
  * @param {string} type - 'movie' or 'tv'
- * @returns {Promise<number|null>} TMDB id, or null when TMDB has no mapping
+ * @returns {Promise<number[]>} TMDB ids, ascending; empty when TMDB has no mapping
+ * @throws {TmdbRequestError} when TMDB could not be asked, or its answer is not a /find result
  */
-export const findTmdbIdByExternalId = async (source, externalId, type) => {
+export const findTmdbIdsByExternalId = async (source, externalId, type) => {
   const externalSource = EXTERNAL_ID_SOURCES[source];
   if (!externalSource) {
     throw new TmdbInvalidRequestError(`Unknown external id source: ${source}`);
@@ -469,15 +483,23 @@ export const findTmdbIdByExternalId = async (source, externalId, type) => {
     throw new TmdbInvalidRequestError('Type must be "movie" or "tv"');
   }
   const value = String(externalId ?? "").trim();
-  if (!value) return null;
+  if (!value) return [];
 
-  const data = await makeTmdbRequest(
-    `/find/${encodeURIComponent(value)}`,
-    { external_source: externalSource },
-    3,
-    24,
-  );
-  return pickFindResult(data, type);
+  const endpoint = `/find/${encodeURIComponent(value)}`;
+  let data;
+  try {
+    data = await makeTmdbRequest(endpoint, { external_source: externalSource }, 3, 24);
+  } catch (error) {
+    // TMDB's 404 is its answer that it does not know the id. Any other
+    // failure leaves the answer unknown, and that is the caller's to handle.
+    if (error instanceof TmdbRequestError && error.status === 404) return [];
+    throw error;
+  }
+  const ids = pickFindResults(data, type);
+  if (ids === null) {
+    throw new TmdbRequestError(`TMDB find by ${source} ${value} answered without a usable ${type} result list`, { endpoint });
+  }
+  return ids;
 };
 
 /**

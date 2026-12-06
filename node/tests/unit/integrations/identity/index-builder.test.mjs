@@ -389,6 +389,103 @@ describe('unidentified claims and the external-id resolver', () => {
       expect(said(logger.debug, /resolved/)).toHaveLength(2);
     });
   });
+
+  /**
+   * Two answers from the resolver are neither an id nor a miss: TMDB holds
+   * several entries for the external id, or the lookup failed. Both leave the
+   * claim unidentified for the build, so the reconciler has nothing to write,
+   * and both say why on the claim.
+   */
+  describe('answers that are not an id: several TMDB entries, or a lookup that failed', () => {
+    const fakeLogger = () => ({ info: jest.fn(), debug: jest.fn(), warn: jest.fn() });
+    const said = (fn, pattern) => fn.mock.calls.map(([message]) => message).filter((message) => pattern.test(message));
+    const resolveTo = (tmdbId, via = 'imdb') => async () => ({ tmdbId, via });
+    const ambiguous = (candidates = [999, 251234], via = 'imdb') => async () => ({ tmdbId: null, reason: 'ambiguous', via, candidates });
+    const failed = (error = 'TMDB API request failed after 3 retries', via = 'imdb') => async () => ({ tmdbId: null, reason: 'lookup-failed', via, error });
+    const build = (resolveExternalId, options = {}) =>
+      buildIdentityIndex([new ExtProvider('sonarr', 'tv', [wayfinders, kingdom])], { resolveExternalId, ...options });
+
+    it('several entries: none is taken, and the claim stays unidentified with the candidates on it', async () => {
+      const index = await build(ambiguous());
+      expect(index.has('tv/The Wayfinders')).toBe(false);
+      expect(index.knows('tv/The Wayfinders')).toBe(true);
+      expect(index.unidentifiedFor('tv')).toEqual([
+        expect.objectContaining({ tmdbId: null, resolvedVia: null, unresolved: { reason: 'ambiguous', via: 'imdb', candidates: [999, 251234] } }),
+      ]);
+      expect(index.providers[0]).toMatchObject({ claims: 2, unidentified: 1, resolved: 0 });
+    });
+
+    it('a failed lookup: the claim stays unidentified for this build and says its id is unknown', async () => {
+      const index = await build(failed());
+      expect(index.has('tv/The Wayfinders')).toBe(false);
+      expect(index.knows('tv/The Wayfinders')).toBe(true);
+      expect(index.unidentifiedFor('tv')).toEqual([
+        expect.objectContaining({ tmdbId: null, unresolved: { reason: 'lookup-failed', via: 'imdb', error: 'TMDB API request failed after 3 retries' } }),
+      ]);
+      expect(index.providers[0]).toMatchObject({ unidentified: 1, resolved: 0 });
+    });
+
+    it('a plain miss carries no reason, and neither does a claim that resolved', async () => {
+      expect((await build(async () => null)).unidentifiedFor('tv')[0].unresolved).toBeNull();
+      expect((await build(resolveTo(251234))).get('tv/The Wayfinders').unresolved).toBeNull();
+    });
+
+    it('each reads differently to the change detector, so the report is rebuilt when the reason changes', async () => {
+      const prints = {
+        resolved: (await build(resolveTo(251234))).fingerprint,
+        miss: (await build(async () => null)).fingerprint,
+        ambiguous: (await build(ambiguous())).fingerprint,
+        otherCandidates: (await build(ambiguous([999, 300000]))).fingerprint,
+        failed: (await build(failed())).fingerprint,
+      };
+      expect(new Set(Object.values(prints)).size).toBe(5);
+      // The same state reads the same on the next pull; an outage that words
+      // itself differently each time is still one state.
+      expect((await build(ambiguous())).fingerprint).toBe(prints.ambiguous);
+      expect((await build(failed('socket hang up'))).fingerprint).toBe(prints.failed);
+    });
+
+    it('several entries are warned about once, with the candidates, then at debug; a changed list is news', async () => {
+      const logger = fakeLogger();
+      const announced = new Map();
+      const line = 'identity: TMDB has 2 entries for tv/The Wayfinders by its imdb id tt29712397 (999, 251234); none is taken, and it stays unidentified until one is pinned by hand (sonarr)';
+      for (let pull = 0; pull < 3; pull++) await build(ambiguous(), { logger, announced });
+      expect(said(logger.warn, /entries for/)).toEqual([line]);
+      expect(said(logger.debug, /entries for/)).toEqual([line, line]);
+
+      await build(ambiguous([999, 251234, 300000]), { logger, announced });
+      expect(said(logger.warn, /entries for/)).toHaveLength(2);
+      expect(said(logger.warn, /entries for/)[1]).toMatch(/TMDB has 3 entries .* \(999, 251234, 300000\)/);
+    });
+
+    it('a failed lookup is warned about once while it lasts, and the id coming back is logged as a resolution', async () => {
+      const logger = fakeLogger();
+      const announced = new Map();
+      const resolvedLine = 'identity: resolved tv/The Wayfinders to TMDB 251234 via imdb (sonarr)';
+      const failedLine = 'identity: TMDB find by imdb tt29712397 failed for tv/The Wayfinders: TMDB API request failed after 3 retries; its id is unknown this pull, nothing is written, and the next pull asks again (sonarr)';
+      await build(resolveTo(251234), { logger, announced });
+
+      // TMDB is down for three pulls.
+      for (let pull = 0; pull < 3; pull++) await build(failed(), { logger, announced });
+      expect(said(logger.warn, /failed for/)).toEqual([failedLine]);
+      expect(said(logger.debug, /failed for/)).toEqual([failedLine, failedLine]);
+
+      // It answers again with the id it had before: said once more, so the log shows the outage ending.
+      await build(resolveTo(251234), { logger, announced });
+      await build(resolveTo(251234), { logger, announced });
+      expect(said(logger.info, /resolved/)).toEqual([resolvedLine, resolvedLine]);
+
+      // A second outage is news again.
+      await build(failed(), { logger, announced });
+      expect(said(logger.warn, /failed for/)).toHaveLength(2);
+    });
+
+    it('an answer the builder does not know is a bug and fails the build, never a quiet miss', async () => {
+      await expect(build(async () => ({ tmdbId: 0 }))).rejects.toThrow(/does not know/);
+      await expect(build(async () => ({ tmdbId: null, reason: 'ambiguous', via: 'imdb', candidates: [5] }))).rejects.toThrow(/does not know/);
+      await expect(build(async () => ({ tmdbId: null, reason: 'maybe' }))).rejects.toThrow(/does not know/);
+    });
+  });
 });
 
 describe('IdentityProvider contract guards', () => {

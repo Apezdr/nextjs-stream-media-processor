@@ -55,6 +55,10 @@ export const SCAN_TRIGGER_KINDS = Object.freeze(new Set([
  * @property {number|null} tmdbId           null = the provider manages the folder but cannot name the TMDB entity
  *                                           ("unidentified"); externalIds must then be non-empty
  * @property {string|null} resolvedVia      'imdb' | 'tvdb' when the index builder filled tmdbId from externalIds
+ * @property {{reason: 'ambiguous', via: string, candidates: number[]}|{reason: 'lookup-failed', via: string, error: string|null}|null} unresolved
+ *                                           why the index builder could not: TMDB holds several entries for the external id
+ *                                           (`candidates`), or the lookup failed and the id is unknown this pull. null when
+ *                                           the claim has an id, when TMDB has no entry, and when nothing was looked up
  * @property {string} source                the provider's `name`
  * @property {number|null} year
  * @property {string|null} title
@@ -232,6 +236,7 @@ export class IdentityProvider {
       libraryRelativePath: normalizeLibraryRelativePath(fields.libraryRelativePath),
       tmdbId,
       resolvedVia: null,
+      unresolved: null,
       source: this.name,
       year: Number.isInteger(fields.year) ? fields.year : null,
       title: fields.title ?? null,

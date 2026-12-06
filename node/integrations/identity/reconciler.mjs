@@ -90,7 +90,9 @@ function providerOnlyRow(claim) {
 /**
  * A managed-but-unidentified row: the provider manages the folder but
  * neither it nor TMDB can name the entity. Carries the folder's own pin (if
- * any) so the page can say what the library is using meanwhile.
+ * any) so the page can say what the library is using meanwhile, and
+ * `unresolved`, which tells TMDB having no entry (null) from TMDB having
+ * several (the candidates to choose from) and from a lookup that failed.
  * @param {import('./provider.mjs').IdentityClaim} claim
  * @param {{tmdbId: number|null, source: string|null}|null} localPin
  */
@@ -108,6 +110,7 @@ function managedUnidentifiedRow(claim, localPin) {
     monitored: claim.monitored ?? null,
     art: claim.art ?? { poster: null, backdrop: null },
     localPin: localPin && localPin.tmdbId ? { tmdbId: localPin.tmdbId, source: localPin.source } : null,
+    unresolved: claim.unresolved ?? null,
   };
 }
 
