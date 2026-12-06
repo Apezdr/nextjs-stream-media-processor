@@ -122,6 +122,10 @@ export function createIdentityService({
   let inFlight = null;
   let timer = null;
   const recentEvents = [];
+  // What the index builds have logged about titles a provider carries
+  // without a TMDB id. Every pull finds them again (the job's, once a minute,
+  // and each scan tick's); the builder says so again only when one changes.
+  const announced = new Map();
 
   if (enabled) {
     logger?.info(
@@ -153,7 +157,7 @@ export function createIdentityService({
     inFlight = (async () => {
       const checkedAt = now().toISOString();
       try {
-        const index = await build(providers, { logger, resolveExternalId: resolver });
+        const index = await build(providers, { logger, resolveExternalId: resolver, announced });
         lastIndex = index;
 
         if (!index.hasData) {

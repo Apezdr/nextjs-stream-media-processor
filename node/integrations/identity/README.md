@@ -70,6 +70,15 @@ lookup, cached for a day — and on a hit the claim becomes an ordinary one
 (`resolvedVia` says how). Radarr items and future providers get the same
 treatment.
 
+The provider goes on reporting the title without an id, so every pull (the
+job's, once a minute, and each scan tick's) resolves it again from the cache.
+The log says so once: `identity: resolved <path> to TMDB <id> via <source>
+(<provider>)` is written at info when the answer appears or changes, and at
+debug on the pulls that only find it again. The count of titles TMDB cannot
+resolve either follows the same rule, keyed on which titles they are. The
+service keeps that memory for the life of the process, so the lines appear
+once more after a restart; a failed pull forgets nothing.
+
 What TMDB cannot resolve either is kept apart in the index and reported
 under `managedUnidentified` — the folder, the provider, its external ids, the
 availability fields, and `localPin` (whatever the folder's own `tmdb.config`

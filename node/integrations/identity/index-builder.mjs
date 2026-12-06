@@ -19,6 +19,12 @@
  * fields a reconcile can act on. The service compares the combined
  * fingerprint between runs so a quiet minute costs the pulls and nothing
  * else — no config reads, no writes, no report rebuild.
+ *
+ * A quiet minute is quiet in the log too. A provider goes on reporting a
+ * title without a TMDB id, so every build resolves it again and would say so
+ * again. The caller's `announced` map remembers what was said: a resolution,
+ * and the count of titles TMDB cannot resolve either, are logged at info when
+ * they appear or change and at debug when a build only finds them again.
  */
 
 import { createHash } from 'crypto';
@@ -197,9 +203,13 @@ export class IdentityIndex {
  * @param {Object} [options.logger]
  * @param {(claim: Object) => Promise<{tmdbId: number, via: string}|null>} [options.resolveExternalId]
  *   fills tmdbId on unidentified claims; null = no resolution attempted
+ * @param {Map<string, Map<string, string>>} [options.announced]
+ *   what earlier builds logged about each provider's titles without a TMDB
+ *   id; the caller keeps it from one build to the next, and this build
+ *   updates it. Without it every build logs them as news.
  * @returns {Promise<IdentityIndex>}
  */
-export async function buildIdentityIndex(providers, { logger = null, resolveExternalId = null } = {}) {
+export async function buildIdentityIndex(providers, { logger = null, resolveExternalId = null, announced = new Map() } = {}) {
   const index = new IdentityIndex();
   const started = Date.now();
 
@@ -240,6 +250,20 @@ export async function buildIdentityIndex(providers, { logger = null, resolveExte
 
     const { claims, durationMs, at } = result;
 
+    // What this pull finds about the provider's titles without a TMDB id,
+    // by subject. Info when the subject is new or its state changed since the
+    // provider's last good pull, debug when the pull only finds it again.
+    // `raised` replaces the provider's memory below, so a subject this pull
+    // no longer raises is forgotten and is news if it comes back; a failed
+    // pull never gets here and forgets nothing.
+    const before = announced.get(provider.name) ?? new Map();
+    const raised = new Map();
+    const announce = (subject, state, message) => {
+      raised.set(subject, state);
+      if (before.get(subject) === state) logger?.debug(message);
+      else logger?.info(message);
+    };
+
     // Resolve external-id-only claims before merging or fingerprinting, so
     // a mapping that appears on TMDB's side moves the fingerprint.
     let resolved = 0;
@@ -251,18 +275,24 @@ export async function buildIdentityIndex(providers, { logger = null, resolveExte
           claim.tmdbId = hit.tmdbId;
           claim.resolvedVia = hit.via ?? null;
           resolved++;
-          logger?.info(`identity: resolved ${claim.libraryRelativePath} to TMDB ${claim.tmdbId} via ${claim.resolvedVia} (${provider.name})`);
+          announce(
+            `resolved ${claim.libraryRelativePath}`,
+            `${claim.tmdbId} via ${claim.resolvedVia}`,
+            `identity: resolved ${claim.libraryRelativePath} to TMDB ${claim.tmdbId} via ${claim.resolvedVia} (${provider.name})`
+          );
         }
       }
     }
 
     let conflicts = 0;
     let unidentified = 0;
+    const unidentifiedPaths = [];
     for (const claim of claims) {
       if (isIdentified(claim)) {
         if (index.add(claim) === 'conflict') conflicts++;
       } else {
         unidentified++;
+        unidentifiedPaths.push(claim.libraryRelativePath);
         index.addUnidentified(claim);
       }
     }
@@ -286,8 +316,15 @@ export async function buildIdentityIndex(providers, { logger = null, resolveExte
       logger?.warn(`identity: provider '${provider.name}' disagreed with an earlier provider on ${conflicts} folder(s)`);
     }
     if (unidentified > 0) {
-      logger?.info(`identity: provider '${provider.name}' manages ${unidentified} title(s) with no TMDB id that TMDB could not resolve either`);
+      // The state is the titles, not the count: one resolved and another
+      // appearing in the same pull reads the same and is still news.
+      announce(
+        'unidentified',
+        unidentifiedPaths.sort().join('\n'),
+        `identity: provider '${provider.name}' manages ${unidentified} title(s) with no TMDB id that TMDB could not resolve either`
+      );
     }
+    announced.set(provider.name, raised);
   }
 
   index.builtAt = new Date(started).toISOString();
