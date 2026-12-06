@@ -182,6 +182,9 @@ export async function getMissingMediaData() {
  * @param {Object|null} [credits] - The credits sidecar value this pass found
  *   (credits-sidecar.mjs: { url, hash }, { absent: true } or { error }),
  *   stored as JSON. This layer never inspects it.
+ * @param {string|null} [firstSeenReplaced] - The date the folder's last
+ *   arrival replaced, while the sidecar still states it (`arrivalReplaced`);
+ *   null clears the stored value
  * @returns {Promise<void>}
  */
 export async function saveMovie(
@@ -208,7 +211,8 @@ export async function saveMovie(
   sourceUrls = null,
   mediaId = null,
   firstSeen = null,
-  credits = null
+  credits = null,
+  firstSeenReplaced = null
 ) {
   await insertOrUpdateMovie(
     name,
@@ -234,7 +238,8 @@ export async function saveMovie(
     sourceUrls,
     mediaId,
     firstSeen,
-    credits
+    credits,
+    firstSeenReplaced
   );
 }
 

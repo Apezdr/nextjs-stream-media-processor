@@ -123,6 +123,61 @@ it rename-proof.
 }
 ```
 
+`firstSeen` is when the folder entered the library, published as `mediaIdentity.firstSeen`. It
+is set once and a replaced or upgraded file does not move it. What moves it is an **arrival**: a
+movie folder (or an episode) that held no video for longer than `VIDEO_RETURN_GRACE_HOURS`
+(default 24) and then holds a file it did not hold before is dated the scan that finds the file.
+While the gap lasts the sidecar records it, with the name and size of each file that went, which
+is how a return is told from an arrival:
+
+```jsonc
+{
+  "videoGone": { "since": "2026-10-05T05:53:10.000Z", "lost": [{ "name": "Dune.2021.mkv", "size": 734003200 }] },
+  "previousFirstSeen": ["2026-07-25T18:02:11.000Z"],  // every date an arrival replaced, for the record
+  "arrivalReplaced": "2026-07-25T18:02:11.000Z",      // the last one, until the folder is next found without a video
+  // a show's sidecar keeps the same per episode, beside its `episodes` date map:
+  "episodesGone": { "s01e03": { "since": "…", "lost": [{ "name": "…", "size": 1 }] } },
+  "episodesReplaced": { "s01e03": "2026-07-25T18:02:11.000Z" }
+}
+```
+
+The date moves on evidence only:
+
+- **The gap record is trusted only as far as the title's row agrees with it.** The row is what the
+  last scan published. A gap is recorded by the scan that sees it start, from the files the row
+  names. A folder found empty whose row published a video starts its gap at that scan, whatever
+  record its sidecar already carries (a sidecar restored from a backup, a gap whose end could not
+  be written). The gap ends in an arrival only when the row published no video. A new folder with
+  no video in it yet is the one gap that starts with nothing lost.
+- **The gap runs to the moment the new file landed**, read from the file's change time, not to the
+  scan that found it. A processor that was down for two days after it caught an upgrade mid-swap
+  measures the eleven minutes the folder was empty.
+- **"The same file" is a file of the same size**, whatever it is called now.
+
+| Found where there was no video | `firstSeen` |
+|---|---|
+| A different file that landed after the grace period | **moves** to the scan that finds it |
+| A different file that landed inside the grace period (an upgrade caught mid-swap), however late it is found | unchanged |
+| The same file (same size, under any name), however long it was gone | unchanged |
+| A file that cannot be read | unchanged |
+| A file that was already there before the gap began (another disk mounted in its place) | unchanged |
+| Any file, after a gap no scan saw the start of (the folder was already empty when this record began; the database was rebuilt) | unchanged |
+| Any file, in a folder whose row published a video last scan (a sidecar restored from a backup) | unchanged |
+| An episode whose coordinate two season folders hold ("Season 1" beside "Season 01") | unchanged |
+
+A movie whose date an arrival has just moved publishes the date it replaced beside it:
+`mediaIdentity: { id, scheme, firstSeen, replacedFirstSeen }`. The key is there from the scan
+that moved the date until the folder is next found without a video, and absent on every other
+title, so it changed no existing entry or hash and needed no payload-version bump. It is how a
+consumer tells a date this processor **moved** from one it merely holds: a consumer that keeps an
+earlier date of its own (the frontend does, for every title older than the sidecars) must not
+take a later `firstSeen` without it. It ends with the next gap on purpose: a marker that outlived
+its gap would hand an old arrival to whichever later upgrade a consumer happened to see the
+folder empty in. The sidecar states it as `arrivalReplaced`, written in the same write as the
+moved date, so a scan that fails before it saves the title's row does not lose it; the
+`movies.first_seen_replaced` column is its cache. Episodes publish no such key; the frontend
+re-creates an episode's document when it comes back.
+
 - **Movie id** — the sidecar's `id`.
 - **Episode id** — `` `${showId}:s${SS}e${EE}` ``, e.g. `mid:3e88b1049fc7a2d1:s01e03`. One
   sidecar per *show*, not per episode.

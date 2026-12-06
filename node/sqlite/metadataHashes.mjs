@@ -478,7 +478,13 @@ export async function generateMovieHashes(db, movie) {
       // landing) could never reach a hash-gated consumer. Both values come from
       // the DB read-side view like everything else here, and firstSeen is the
       // durable sidecar date or null — never a per-pass timestamp.
-      mediaIdentity: { id: movie.media_id ?? null, firstSeen: movie.first_seen ?? null },
+      // replacedFirstSeen is folded in only when set, as it is published: a
+      // key with a null value here would move every movie's hash once.
+      mediaIdentity: {
+        id: movie.media_id ?? null,
+        firstSeen: movie.first_seen ?? null,
+        ...(movie.first_seen_replaced ? { replacedFirstSeen: movie.first_seen_replaced } : {}),
+      },
       // Stable null fallback, NOT a fresh timestamp: this value is folded
       // into the hash, so a per-call `new Date()` would move the stored hash
       // on every regeneration for rows without a media mtime (no mp4 found /

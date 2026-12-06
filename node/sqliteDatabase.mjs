@@ -228,7 +228,8 @@ export async function initializeSchema(dbType, db) {
         payload_signature TEXT,  -- which payload shape produced this row (see migrateToSchemaParityColumns)
         media_id TEXT,           -- stable identity; cache of the .mediaid.json sidecar
         first_seen TEXT,         -- when the folder entered the library; cache of the sidecar's firstSeen
-        credits TEXT             -- the published credits sidecar value, JSON (credits-sidecar.mjs)
+        credits TEXT,            -- the published credits sidecar value, JSON (credits-sidecar.mjs)
+        first_seen_replaced TEXT -- the date the folder's last arrival replaced; cache of the sidecar's arrivalReplaced
       );
     `);
 
@@ -500,6 +501,13 @@ export async function migrateToSchemaParityColumns(db) {
     // upgrade bumps it, a preserved download mtime buries it).
     ['movies',   'first_seen TEXT'],
     ['tv_shows', 'first_seen TEXT'],
+    // The date a movie folder's ARRIVAL replaced (utils/mediaIdentity.mjs),
+    // published as mediaIdentity.replacedFirstSeen from the scan that moved
+    // the date until the folder is next found without a video. A CACHE of the
+    // sidecar's `arrivalReplaced`, like the two columns above, so dropping it
+    // and rescanning restores it. NULL for nearly every row, and such a row
+    // publishes no key.
+    ['movies',   'first_seen_replaced TEXT'],
     // The credits sidecar value each title publishes (JSON; see
     // components/media-scanner/domain/credits-sidecar.mjs). NULL on a row
     // written before it existed, which publishes no `credits` key; the payload
@@ -982,6 +990,7 @@ export async function getMovies() {
         // mediaIdentity shipped as a permanent null.
         media_id: movie.media_id ?? null,
         first_seen: movie.first_seen ?? null,
+        first_seen_replaced: movie.first_seen_replaced ?? null,
         // The credits sidecar value, parsed; null for a row written before it
         // existed, which the builder publishes as no key at all.
         credits: safeJson(movie.credits, null),
@@ -1078,6 +1087,7 @@ export async function getMovieById(id) {
         // mediaIdentity shipped as a permanent null.
         media_id: movie.media_id ?? null,
         first_seen: movie.first_seen ?? null,
+        first_seen_replaced: movie.first_seen_replaced ?? null,
         // The credits sidecar value, parsed; null for a row written before it
         // existed, which the builder publishes as no key at all.
         credits: safeJson(movie.credits, null),
@@ -1148,6 +1158,7 @@ export async function getMovieByName(name) {
         // mediaIdentity shipped as a permanent null.
         media_id: movie.media_id ?? null,
         first_seen: movie.first_seen ?? null,
+        first_seen_replaced: movie.first_seen_replaced ?? null,
         // The credits sidecar value, parsed; null for a row written before it
         // existed, which the builder publishes as no key at all.
         credits: safeJson(movie.credits, null),
@@ -1546,6 +1557,10 @@ const MOVIE_UPSERT_UPDATE = mediaUpsertUpdate('movies', [
   // cached value.
   ['media_id', 'COALESCE(excluded.media_id, movies.media_id)'],
   ['first_seen', 'COALESCE(excluded.first_seen, movies.first_seen)'],
+  // NOT COALESCE-preserved, unlike the two above: the sidecar stops stating
+  // it when the folder is next found without a video, and a save has to be
+  // able to clear it then.
+  ['first_seen_replaced', 'excluded.first_seen_replaced'],
   // Not COALESCE-preserved, as on tv_shows. The change guard below opens on
   // it: an `unreadable` re-read on an unchanged directory that reads now must
   // land.
@@ -1576,7 +1591,8 @@ export async function insertOrUpdateMovie(
   sourceUrls = null,
   mediaId = null,
   firstSeen = null,
-  credits = null
+  credits = null,
+  firstSeenReplaced = null
 ) {
   return writeMediaTable("movies", async (db) => {
     // Image cache-bust hashes are precomputed by the scanner from the SAME stat
@@ -1642,8 +1658,8 @@ export async function insertOrUpdateMovie(
           poster_hash, poster_mtime, backdrop_hash, backdrop_mtime, logo_hash, logo_mtime,
           backdrop_focal, backdrop_focal_suggested, metadata, pristine_metadata,
           poster_source_url, backdrop_source_url, logo_source_url, payload_signature, media_id, first_seen,
-          credits
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          credits, first_seen_replaced
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(name) DO UPDATE SET
           ${MOVIE_UPSERT_UPDATE.set}
         WHERE (movies.directory_hash IS NULL OR movies.directory_hash <> excluded.directory_hash
@@ -1693,7 +1709,8 @@ export async function insertOrUpdateMovie(
           movie.payload_signature,
           mediaId,
           firstSeen,
-          credits == null ? null : JSON.stringify(credits)
+          credits == null ? null : JSON.stringify(credits),
+          firstSeenReplaced
         ]
       )
     );

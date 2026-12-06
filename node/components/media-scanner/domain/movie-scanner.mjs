@@ -20,6 +20,7 @@ import {
   repointMediaIdentity,
   setPrimarySource,
   filenameFromUrl,
+  publishedVideoPrints,
 } from '../../../utils/mediaIdentity.mjs';
 import { currentPayloadSignature } from '../../../lib/payloadVersion.mjs';
 import {
@@ -609,6 +610,16 @@ export async function scanMovies(db, dirPath, prefixPath, basePath, langMap, cur
         // If the sidecar was deleted, it self-heals to the date consumers
         // already hold rather than re-dating the title to this scan.
         firstSeenHint: existingMovie?.first_seen ?? null,
+        // The folder's videos now, and the ones its row published before this
+        // scan (none at all for a folder with no row). A folder found without
+        // a video has that recorded with the files that went; a different
+        // file found after the grace period, in a folder the last scan
+        // published without a video, is an arrival and moves the first-seen
+        // date published below.
+        videoFiles,
+        lastPublished: existingMovie
+          ? { videos: publishedVideoPrints(storedUrls?.sources, Boolean(storedUrls?.mp4)) }
+          : null,
       });
       let mediaId = identity.id;
 
@@ -891,7 +902,13 @@ export async function scanMovies(db, dirPath, prefixPath, basePath, langMap, cur
         // It is published and folded into the movie hash, so a per-pass `now`
         // here would move that hash on every rescan of an unwritable folder.
         identity.durableFirstSeen,
-        credits
+        credits,
+        // The date the folder's last arrival replaced, published beside
+        // firstSeen so a consumer can tell a date this processor moved. The
+        // sidecar states it from the scan that moves the date until the
+        // folder is next found without a video; this column is its cache, and
+        // every save writes what the sidecar says now, null included.
+        identity.replacedFirstSeen
       );
 
       // Immediately regenerate the metadata hash using the fresh data just saved.

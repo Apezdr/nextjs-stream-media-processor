@@ -147,14 +147,26 @@ function slimSeasons(seasons) {
  * it, a download with a preserved mtime buries it. It is null when the sidecar
  * could not be written, never a per-pass timestamp (it is folded into the hash).
  *
+ * `replacedFirstSeen` is on a movie whose date an ARRIVAL has just moved: the
+ * date firstSeen replaced when a video arrived in a folder that had held none
+ * (utils/mediaIdentity.mjs). It is published from the scan that moved the
+ * date until the folder is next found without a video, and it is how a
+ * consumer tells a date this processor moved from one it merely holds. Every
+ * other row publishes no key, so adding the field changed no existing entry.
+ *
  * Shared by both builders so the movie and show shapes cannot drift apart.
  *
- * @param {{media_id?: string|null, first_seen?: string|null}} row
- * @returns {{id: string, scheme: 'mid', firstSeen: string|null}|null}
+ * @param {{media_id?: string|null, first_seen?: string|null, first_seen_replaced?: string|null}} row
+ * @returns {{id: string, scheme: 'mid', firstSeen: string|null, replacedFirstSeen?: string}|null}
  */
 export function buildMediaIdentity(row) {
   if (!row?.media_id) return null;
-  return { id: row.media_id, scheme: 'mid', firstSeen: row.first_seen ?? null };
+  return {
+    id: row.media_id,
+    scheme: 'mid',
+    firstSeen: row.first_seen ?? null,
+    ...(row.first_seen_replaced ? { replacedFirstSeen: row.first_seen_replaced } : {}),
+  };
 }
 
 /**

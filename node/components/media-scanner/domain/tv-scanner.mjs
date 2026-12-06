@@ -7,7 +7,10 @@ import {
   repointMediaIdentity,
   episodeMediaId,
   episodeSeenKey,
-  recordEpisodesFirstSeen,
+  recordEpisodeChanges,
+  isVideoArrival,
+  publishedVideoPrints,
+  videoReturnGraceMs,
 } from '../../../utils/mediaIdentity.mjs';
 import { currentPayloadSignature } from '../../../lib/payloadVersion.mjs';
 import {
@@ -340,11 +343,53 @@ async function processEpisodeSubtitles(seasonPath, episodeFiles, encodedShowName
  * caller persists the batch after every season has been walked. When the show
  * has no durable sidecar the answer is null — the value is folded into the
  * episode hash, so an unpersisted date would move that hash on every rebuild.
+ *
+ * The one thing that moves a date is an ARRIVAL: a coordinate the sidecar
+ * records as holding no video (`tracker.gone`), which the show's row did not
+ * publish last scan either (`tracker.published`), found with a file that is
+ * not one of those that went, after the grace period (isVideoArrival). It is
+ * dated `tracker.now` and queued in `tracker.arrived`; a video that is back
+ * and is not an arrival is queued in `tracker.back`, which only ends its gap.
+ * A record for an episode the row DID publish is not that episode's gap (a
+ * sidecar restored from a backup), and without a row there is nothing to
+ * confirm it; both end the gap and move nothing.
+ *
+ * A coordinate found in a second season folder as well ("Season 1" beside
+ * "Season 01") is never an arrival: which of the two files is the episode is
+ * not something to move a date on, and the season tasks run in no fixed
+ * order. An arrival decided on the first folder's file is taken back
+ * (`tracker.undone`, which the caller writes back into what it publishes).
+ *
+ * @param {Array<{name: string, size: number|null, landedAt?: number}>} [videos]
+ *        The episode's files now (isVideoArrival).
  */
-function resolveEpisodeFirstSeen(tracker, seasonNumber, episodeNumber) {
+function resolveEpisodeFirstSeen(tracker, seasonNumber, episodeNumber, videos = []) {
   if (!tracker) return null;
   const key = episodeSeenKey(seasonNumber, episodeNumber);
-  if (tracker.known[key]) return tracker.known[key];
+  tracker.seen.add(key);
+  if (tracker.known[key]) {
+    const gone = tracker.gone[key];
+    if (gone && tracker.durable) {
+      if (!tracker.settled.has(key)) {
+        tracker.settled.add(key);
+        const rowWasEmpty = Boolean(tracker.published) && !tracker.published.has(key);
+        if (rowWasEmpty && isVideoArrival(gone, videos, { now: tracker.now, graceMs: tracker.graceMs })) {
+          tracker.replaced[key] = tracker.known[key];
+          tracker.known[key] = tracker.now;
+          tracker.arrived[key] = tracker.now;
+        } else {
+          tracker.back.push(key);
+        }
+      } else if (tracker.arrived[key]) {
+        tracker.undone[key] = tracker.replaced[key];
+        tracker.known[key] = tracker.replaced[key];
+        delete tracker.arrived[key];
+        delete tracker.replaced[key];
+        tracker.back.push(key);
+      }
+    }
+    return tracker.known[key];
+  }
   if (!tracker.durable) return null;
   tracker.known[key] = tracker.now;
   tracker.added[key] = tracker.now;
@@ -352,18 +397,50 @@ function resolveEpisodeFirstSeen(tracker, seasonNumber, episodeNumber) {
 }
 
 /**
- * Null out the dates of episodes whose first-seen could not be persisted, so
- * the payload never carries a date the next rebuild would contradict.
+ * Put back what is on disk for episodes whose first-seen change could not be
+ * persisted, so the payload never carries a date the next rebuild would
+ * contradict: null for a new coordinate, the old date for an arrival.
  */
-function clearUndurableEpisodeDates(seasonsObj, added) {
+function clearUndurableEpisodeDates(seasonsObj, added, replaced = {}) {
   for (const seasonData of Object.values(seasonsObj)) {
     for (const episodeData of Object.values(seasonData?.episodes || {})) {
       const identity = episodeData?.mediaIdentity;
       if (!identity?.id) continue;
       const key = identity.id.split(':').pop();
       if (added[key]) identity.firstSeen = null;
+      else if (replaced[key]) identity.firstSeen = replaced[key];
     }
   }
+}
+
+/**
+ * The episodes a stored show row publishes, by coordinate (episodeSeenKey),
+ * each with the name and size of its files (publishedVideoPrints). The value
+ * is null, "published, but not enough is on record to know the files again",
+ * for an episode with a file whose size is not on record, and for a
+ * coordinate two season folders both publish ("Season 1" beside "Season 01"):
+ * no gap is started on a null, so nothing is ever decided on either.
+ *
+ * @param {Object|null|undefined} show - the stored row (getTVShowByName)
+ * @returns {Map<string, Array<{name: string, size: number}>|null>|null} null
+ *   when there is no row, or the row publishes an episode without an identity:
+ *   it cannot then say which coordinates it holds, and nothing is decided on it.
+ */
+export function publishedEpisodeVideos(show) {
+  if (!show) return null;
+  const published = new Map();
+  for (const seasonData of Object.values(show.seasons || {})) {
+    for (const episodeData of Object.values(seasonData?.episodes || {})) {
+      const id = episodeData?.mediaIdentity?.id;
+      if (typeof id !== 'string') return null;
+      const key = id.split(':').pop();
+      published.set(
+        key,
+        published.has(key) ? null : publishedVideoPrints(episodeData.sources, Boolean(episodeData.videoURL))
+      );
+    }
+  }
+  return published;
 }
 
 async function processEpisode(episodeFiles, seasonPath, showName, encodedShowName, encodedSeasonName, seasonNumber, prefixPath, basePath, langMap, seasonFiles, showMediaId = null, episodeSeen = null, managedFilenamesForShow = null) {
@@ -407,6 +484,22 @@ async function processEpisode(episodeFiles, seasonPath, showName, encodedShowNam
 
   const info = primary._info;
 
+  // The episode's files as the gap rule reads them (isVideoArrival). When each
+  // file landed is read only for a coordinate the sidecar records as gone,
+  // the one time it is used. A file that cannot be read then is left without
+  // a size, which is never an arrival.
+  const episodeVideos = sources.map(source => ({ name: source.filename, size: source.size }));
+  if (showMediaId && episodeSeen?.gone?.[episodeSeenKey(seasonNumber, episodeNumber)]) {
+    for (const video of episodeVideos) {
+      try {
+        video.landedAt = (await fs.stat(join(seasonPath, video.name))).ctimeMs;
+      } catch (err) {
+        video.size = null;
+        logger.warn(`Could not read ${join(seasonPath, video.name)}: ${err.code || err.message}`);
+      }
+    }
+  }
+
   const episodeData = {
     _id: info?.uuid,
     // Stable identity: the show's id plus the season/episode coordinate.
@@ -416,7 +509,7 @@ async function processEpisode(episodeFiles, seasonPath, showName, encodedShowNam
       ? {
           id: episodeMediaId(showMediaId, seasonNumber, episodeNumber),
           scheme: 'mid',
-          firstSeen: resolveEpisodeFirstSeen(episodeSeen, seasonNumber, episodeNumber),
+          firstSeen: resolveEpisodeFirstSeen(episodeSeen, seasonNumber, episodeNumber, episodeVideos),
         }
       : null,
     filename: primary.filename,
@@ -1062,9 +1155,28 @@ export async function scanTVShows(db, dirPath, prefixPath, basePath, langMap, is
       // them in `added`, persisted in ONE sidecar write after the seasons below.
       // The sidecar is excluded from the directory hash (HASH_EXCLUDED_FILES),
       // so that write cannot make the next scan think the show changed.
+      //
+      // The same tracker carries the episodes the sidecar records as holding no
+      // video (`gone`), and what this scan finds about them: `arrived` (dated
+      // now, the date it replaced in `replaced`) and `back` (gap over, date
+      // kept). `seen` is every coordinate found, so the ones the sidecar knows
+      // and this scan did not find can have their gap started below.
+      // `published` is what the show's row held before this scan (it is saved
+      // further down); a gap starts and ends against it. It is read only for
+      // a show that has a gap to end, and below for one that has one to start.
+      const hasGaps = Object.keys(showIdentity.episodesGone).length > 0;
       const episodeSeen = {
         known: { ...showIdentity.episodes },
         added: {},
+        gone: { ...showIdentity.episodesGone },
+        published: hasGaps ? publishedEpisodeVideos(await getTVShowByName(showName)) : null,
+        seen: new Set(),
+        settled: new Set(),
+        arrived: {},
+        replaced: {},
+        undone: {},
+        back: [],
+        graceMs: videoReturnGraceMs(),
         now: new Date().toISOString(),
         durable: showIdentity.origin !== 'derived-unwritable',
       };
@@ -1092,14 +1204,73 @@ export async function scanTVShows(db, dirPath, prefixPath, basePath, langMap, is
         }))
       );
 
-      // Persist newly observed episodes. If the write does not land, publish
-      // null for exactly those episodes: a date that is not on disk would be
+      // An arrival that a second season folder took back (see
+      // resolveEpisodeFirstSeen): the episode built from the first folder's
+      // file already carries the moved date, so put the date it had back.
+      if (Object.keys(episodeSeen.undone).length > 0) {
+        clearUndurableEpisodeDates(seasonsObj, {}, episodeSeen.undone);
+      }
+
+      // Episodes the sidecar knows that this scan did not find (every season
+      // was walked above, so a coordinate not seen holds no video the scan
+      // can publish). The row is what the last scan published, and what is
+      // done with each depends on it, as for a movie folder
+      // (utils/mediaIdentity.mjs, videoPresenceChange):
+      //  - the row did not publish it either: it is in the gap its record
+      //    describes, if it has one, and nothing changes. Without a record it
+      //    was gone before any scan could say when, and its return moves
+      //    nothing;
+      //  - the row published it: its gap starts now, with the files the row
+      //    names. A record it already had is not this gap's (a restored
+      //    sidecar, or a gap whose end could not be written) and is replaced,
+      //    or dropped when the row cannot name the files;
+      //  - there is no row to ask: a record nothing vouches for is dropped.
+      const goneNow = {};
+      const unvouched = [];
+      if (episodeSeen.durable) {
+        const unseen = Object.keys(episodeSeen.known).filter(key => !episodeSeen.seen.has(key));
+        if (unseen.length > 0) {
+          const published = hasGaps
+            ? episodeSeen.published
+            : publishedEpisodeVideos(await getTVShowByName(showName));
+          for (const key of unseen) {
+            const hasRecord = Boolean(episodeSeen.gone[key]);
+            if (published && !published.has(key)) continue;
+            const lost = published?.get(key);
+            if (Array.isArray(lost) && lost.length > 0) goneNow[key] = { since: episodeSeen.now, lost };
+            else if (hasRecord) unvouched.push(key);
+          }
+        }
+      }
+
+      // Persist what this scan learned, in one write. If it does not land,
+      // publish what is on disk for exactly those episodes: null for a new
+      // one, the old date for an arrival. A date that is not on disk would be
       // re-minted by the next rebuild and flap the episode hash.
-      if (Object.keys(episodeSeen.added).length > 0) {
-        const persisted = await recordEpisodesFirstSeen({ dir: showPath, added: episodeSeen.added });
+      const gapsEnded = [...episodeSeen.back, ...unvouched];
+      const episodeChanges =
+        Object.keys(episodeSeen.added).length +
+        Object.keys(episodeSeen.arrived).length +
+        gapsEnded.length +
+        Object.keys(goneNow).length;
+      if (episodeChanges > 0) {
+        const persisted = await recordEpisodeChanges({
+          dir: showPath,
+          added: episodeSeen.added,
+          arrived: episodeSeen.arrived,
+          back: gapsEnded,
+          gone: goneNow,
+        });
         if (!persisted) {
-          logger.warn(`episode first-seen dates not persisted for tv/${showName}; publishing null`);
-          clearUndurableEpisodeDates(seasonsObj, episodeSeen.added);
+          logger.warn(`episode first-seen dates not persisted for tv/${showName}; publishing what is on disk`);
+          clearUndurableEpisodeDates(seasonsObj, episodeSeen.added, episodeSeen.replaced);
+        } else {
+          for (const [key, date] of Object.entries(episodeSeen.arrived)) {
+            logger.info(
+              `identity: a video arrived for tv/${showName} ${key}, which held none since ` +
+              `${episodeSeen.gone[key].since}; first seen ${episodeSeen.replaced[key]} -> ${date}`
+            );
+          }
         }
       }
 
