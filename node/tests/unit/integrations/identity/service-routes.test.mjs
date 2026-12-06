@@ -437,6 +437,43 @@ describe('identity job and change detector', () => {
     await fs.rm(showDir, { recursive: true, force: true });
   });
 
+  it('logs that resolution once, however many times the job and the scan tick pull the providers', async () => {
+    const showDir = join(basePath, 'tv', 'The Wayfinders');
+    await fs.mkdir(showDir, { recursive: true });
+    await saveTmdbConfig(join(showDir, 'tmdb.config'), { tmdb_id: 251234, tmdb_id_source: 'sonarr' });
+    const sonarrItems = [
+      { id: 1, title: 'The Wayfinders', year: 2025, path: '/processed_tv/The Wayfinders', tvdbId: 470313, tmdbId: 0, imdbId: 'tt29712397', status: 'continuing', monitored: true, statistics: { episodeFileCount: 6 } },
+    ];
+    const logger = { info: jest.fn(), debug: jest.fn(), warn: jest.fn(), error: jest.fn() };
+    const svc = createIdentityService({
+      env: { SONARR_URL: 'http://sonarr:8989', SONARR_API_KEY: 'k' },
+      basePath,
+      logger,
+      fetchImpl: async (url) => (new URL(url).pathname === '/api/v3/series'
+        ? { ok: true, status: 200, json: async () => sonarrItems }
+        : { ok: false, status: 404, json: async () => ({}) }),
+      resolveExternalId: async () => ({ tmdbId: 251234, via: 'imdb' }),
+      intervalMs: 0,
+    });
+
+    // Three minutes of production: a scan tick, the job's three pulls, the next scan tick.
+    const reasons = ['scan-tick', 'identity-tick', 'identity-tick', 'identity-tick', 'scan-tick'];
+    for (const reason of reasons) {
+      const report = await svc.reconcileForTick({ reason });
+      expect(report.totals).toMatchObject({ keep: 1, write: 0, managedUnidentified: 0 });
+      expect(svc.getStatus().providers[0].lastFetch).toMatchObject({ unidentified: 0, resolved: 1 });
+    }
+
+    const infoLines = logger.info.mock.calls.map(([message]) => message);
+    expect(infoLines.filter((message) => /identity: resolved/.test(message)))
+      .toEqual(['identity: resolved tv/The Wayfinders to TMDB 251234 via imdb (sonarr)']);
+    // The scan tick's own summary is still one line per forced run.
+    expect(infoLines.filter((message) => message === 'identity reconcile: done')).toHaveLength(2);
+    expect(logger.warn).not.toHaveBeenCalled();
+    expect(logger.error).not.toHaveBeenCalled();
+    await fs.rm(showDir, { recursive: true, force: true });
+  });
+
   it('with the job off, staleAfterMs falls back to three scan ticks and start() is a no-op', () => {
     const off = createIdentityService({
       env: { RADARR_URL: 'http://radarr:7878', RADARR_API_KEY: 'k', IDENTITY_RECONCILE_INTERVAL_SECONDS: '0' },

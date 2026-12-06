@@ -255,6 +255,140 @@ describe('unidentified claims and the external-id resolver', () => {
     expect(index.unidentifiedCount).toBe(0);
     expect(index.providerConflicts).toEqual([]);
   });
+
+  /**
+   * A provider goes on reporting a title without a TMDB id, so every pull
+   * finds the same thing again. Production, 2026-12-06: one series Sonarr had
+   * carried with tmdbId 0 for ten weeks was resolved on each of the job's
+   * pulls (one a minute) and each scan tick's (one every three), and every
+   * one of them logged the resolution at info: 1,920 lines a day, an eighth
+   * of the whole log, all saying the same thing.
+   */
+  describe('what is logged about them: when it appears or changes, not on every pull', () => {
+    const fakeLogger = () => ({ info: jest.fn(), debug: jest.fn(), warn: jest.fn() });
+    const said = (fn, pattern) => fn.mock.calls.map(([message]) => message).filter((message) => pattern.test(message));
+    const resolveTo = (tmdbId, via = 'imdb') => async () => ({ tmdbId, via });
+    const resolvedLine = 'identity: resolved tv/The Wayfinders to TMDB 251234 via imdb (sonarr)';
+    const unresolvedLine = "identity: provider 'sonarr' manages 1 title(s) with no TMDB id that TMDB could not resolve either";
+
+    it('a resolution found again on every pull is logged at info once, then at debug', async () => {
+      const logger = fakeLogger();
+      const announced = new Map();
+      const provider = new ExtProvider('sonarr', 'tv', [wayfinders, kingdom]);
+      for (let pull = 0; pull < 4; pull++) {
+        const index = await buildIdentityIndex([provider], { logger, resolveExternalId: resolveTo(251234), announced });
+        // Still resolved on every pull: only the log line is held back.
+        expect(index.get('tv/The Wayfinders')).toMatchObject({ tmdbId: 251234, resolvedVia: 'imdb' });
+        expect(index.providers[0]).toMatchObject({ unidentified: 0, resolved: 1 });
+      }
+      expect(said(logger.info, /resolved/)).toEqual([resolvedLine]);
+      expect(said(logger.debug, /resolved/)).toEqual([resolvedLine, resolvedLine, resolvedLine]);
+    });
+
+    it('a caller that keeps nothing between builds gets the line from every build', async () => {
+      const logger = fakeLogger();
+      const provider = new ExtProvider('sonarr', 'tv', [wayfinders]);
+      await buildIdentityIndex([provider], { logger, resolveExternalId: resolveTo(251234) });
+      await buildIdentityIndex([provider], { logger, resolveExternalId: resolveTo(251234) });
+      expect(said(logger.info, /resolved/)).toEqual([resolvedLine, resolvedLine]);
+    });
+
+    it('a different answer for the same folder is news', async () => {
+      const logger = fakeLogger();
+      const announced = new Map();
+      const provider = new ExtProvider('sonarr', 'tv', [wayfinders]);
+      await buildIdentityIndex([provider], { logger, resolveExternalId: resolveTo(251234), announced });
+      await buildIdentityIndex([provider], { logger, resolveExternalId: resolveTo(289024), announced });
+      await buildIdentityIndex([provider], { logger, resolveExternalId: resolveTo(289024), announced });
+      await buildIdentityIndex([provider], { logger, resolveExternalId: resolveTo(289024, 'tvdb'), announced });
+      expect(said(logger.info, /resolved/)).toEqual([
+        resolvedLine,
+        'identity: resolved tv/The Wayfinders to TMDB 289024 via imdb (sonarr)',
+        'identity: resolved tv/The Wayfinders to TMDB 289024 via tvdb (sonarr)',
+      ]);
+    });
+
+    it('a title the provider comes to identify itself is forgotten, so losing the id again is news', async () => {
+      const logger = fakeLogger();
+      const announced = new Map();
+      const resolveExternalId = jest.fn(resolveTo(251234));
+      const provider = new ExtProvider('sonarr', 'tv', [wayfinders]);
+      await buildIdentityIndex([provider], { logger, resolveExternalId, announced });
+
+      provider.items = [{ ...wayfinders, tmdbId: 251234 }];
+      await buildIdentityIndex([provider], { logger, resolveExternalId, announced });
+      expect(resolveExternalId).toHaveBeenCalledTimes(1); // the provider's own id needs no lookup
+      expect(said(logger.info, /resolved/)).toHaveLength(1);
+      expect(said(logger.debug, /resolved/)).toHaveLength(0);
+
+      provider.items = [wayfinders];
+      await buildIdentityIndex([provider], { logger, resolveExternalId, announced });
+      expect(said(logger.info, /resolved/)).toEqual([resolvedLine, resolvedLine]);
+    });
+
+    it('a pull that fails forgets nothing, so the next good pull does not repeat the line', async () => {
+      const logger = fakeLogger();
+      const announced = new Map();
+      const provider = new ExtProvider('sonarr', 'tv', [wayfinders]);
+      const pull = provider.fetchClaims.bind(provider);
+      await buildIdentityIndex([provider], { logger, resolveExternalId: resolveTo(251234), announced });
+
+      provider.fetchClaims = async () => { throw new Error('HTTP 503'); };
+      const down = await buildIdentityIndex([provider], { logger, resolveExternalId: resolveTo(251234), announced });
+      expect(down.hasData).toBe(false);
+      expect(said(logger.warn, /failed this tick/)).toHaveLength(1);
+
+      provider.fetchClaims = pull;
+      await buildIdentityIndex([provider], { logger, resolveExternalId: resolveTo(251234), announced });
+      expect(said(logger.info, /resolved/)).toEqual([resolvedLine]);
+      expect(said(logger.debug, /resolved/)).toEqual([resolvedLine]);
+    });
+
+    it('titles TMDB cannot resolve either are counted when the set of them changes', async () => {
+      const logger = fakeLogger();
+      const announced = new Map();
+      const other = { folder: 'Another Show', tmdbId: 0, externalIds: { tvdb: 1 } };
+      const provider = new ExtProvider('sonarr', 'tv', [wayfinders, kingdom]);
+      const build = () => buildIdentityIndex([provider], { logger, resolveExternalId: async () => null, announced });
+
+      await build();
+      await build();
+      expect(said(logger.info, /could not resolve/)).toEqual([unresolvedLine]);
+      expect(said(logger.debug, /could not resolve/)).toEqual([unresolvedLine]);
+
+      // The same count, a different title: the line would read the same, and it is still news.
+      provider.items = [other, kingdom];
+      await build();
+      expect(said(logger.info, /could not resolve/)).toEqual([unresolvedLine, unresolvedLine]);
+
+      provider.items = [wayfinders, other];
+      await build();
+      expect(said(logger.info, /could not resolve/)[2]).toMatch(/manages 2 title\(s\)/);
+
+      // None left, then one again: said again, because nothing was being said in between.
+      provider.items = [kingdom];
+      await build();
+      provider.items = [other, kingdom];
+      await build();
+      expect(said(logger.info, /could not resolve/)).toHaveLength(4);
+      expect(said(logger.debug, /could not resolve/)).toHaveLength(1);
+    });
+
+    it('each provider is remembered apart from the others', async () => {
+      const logger = fakeLogger();
+      const announced = new Map();
+      const film = { folder: 'A Film (2026)', tmdbId: 0, externalIds: { imdb: 'tt0000001' } };
+      const providers = [new ExtProvider('radarr', 'movie', [film]), new ExtProvider('sonarr', 'tv', [wayfinders])];
+      const resolveExternalId = async (claim) => ({ tmdbId: claim.mediaType === 'movie' ? 900001 : 251234, via: 'imdb' });
+      await buildIdentityIndex(providers, { logger, resolveExternalId, announced });
+      await buildIdentityIndex(providers, { logger, resolveExternalId, announced });
+      expect(said(logger.info, /resolved/)).toEqual([
+        'identity: resolved movies/A Film (2026) to TMDB 900001 via imdb (radarr)',
+        resolvedLine,
+      ]);
+      expect(said(logger.debug, /resolved/)).toHaveLength(2);
+    });
+  });
 });
 
 describe('IdentityProvider contract guards', () => {
