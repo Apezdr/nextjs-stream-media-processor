@@ -61,6 +61,7 @@ import {
   episodeCreditsFileName,
   CREDITS_FILE_NAME,
 } from './credits-sidecar.mjs';
+import { recordUnseenEpisodeGapsOnce } from './unseen-gaps.mjs';
 
 const logger = createCategoryLogger('tv-scanner');
 
@@ -771,6 +772,12 @@ export async function scanTVShows(db, dirPath, prefixPath, basePath, langMap, is
   const creditsRetryMap = new Map(existingShowHashes.map(s => [s.name, s.credits_retry === 1]));
   const existingShowNames = new Set(existingShowHashes.map(s => s.name));
 
+  // Once per library, before this scan writes a row: the episodes a show's
+  // sidecar knows, that its row does not publish and that have no gap record,
+  // are given one, so their return can be an arrival (unseen-gaps.mjs). Never
+  // throws.
+  await recordUnseenEpisodeGapsOnce({ tvDir: dirPath, publishedOf: publishedEpisodeVideos });
+
   // Bounded concurrency for season processing (moderate load — not unbounded)
   const seasonLimit = pLimit(3);
 
@@ -1217,9 +1224,9 @@ export async function scanTVShows(db, dirPath, prefixPath, basePath, langMap, is
       // done with each depends on it, as for a movie folder
       // (utils/mediaIdentity.mjs, videoPresenceChange):
       //  - the row did not publish it either: it is in the gap its record
-      //    describes, if it has one, and nothing changes. Without a record it
-      //    was gone before any scan could say when, and its return moves
-      //    nothing;
+      //    describes, if it has one, and nothing changes. Without a record
+      //    nothing says when it went, and its return moves nothing (the
+      //    unseen-gaps step gives such an episode a record, once per library);
       //  - the row published it: its gap starts now, with the files the row
       //    names. A record it already had is not this gap's (a restored
       //    sidecar, or a gap whose end could not be written) and is replaced,

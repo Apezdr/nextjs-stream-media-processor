@@ -56,9 +56,17 @@
 // before; a record is trusted only while that row agrees with it; the gap is
 // measured to the moment the new file landed on disk, not to the scan that
 // found it; and it ends in an arrival only when the row agrees the folder was
-// empty. So a folder that was already without a video when this record began,
-// a sidecar restored from a backup, a rebuilt database and a processor that
-// was down while a file was swapped all leave the date where it was.
+// empty. So a gap no scan saw the start of, a sidecar restored from a backup,
+// a rebuilt database and a processor that was down while a file was swapped
+// all leave the date where it was.
+//
+// One kind of gap nobody saw start is recorded all the same, once per
+// library: a title that is without a video and without a record at the scan
+// that runs the unseen-gaps step (media-scanner/domain/unseen-gaps.mjs) has
+// its gap started at that scan, with nothing lost. Without that, the titles
+// the rule was written for would never have a record in a library that is
+// older than the rule. Nothing says which file went from such a title, so
+// the same file copied back to it after the grace period is an arrival too.
 //
 // A movie whose date an arrival moved states the date it replaced in its
 // sidecar (`arrivalReplaced`) and publishes it beside the new one
@@ -75,7 +83,7 @@
 //   | New folder with no video, its first video after the grace period | dated the scan that finds it
 //   | Video gone, the SAME file back (same size; a mount that returned, a restore) | unchanged, however long it was gone
 //   | Video gone and back within the grace period, however late a scan finds it | unchanged
-//   | A gap no scan saw the start of           | unchanged
+//   | A gap no scan saw the start of           | unchanged (except the gaps the unseen-gaps step starts, once per library)
 //   | Sidecar deleted                          | restored from the SQLite-cached date (firstSeenHint)
 //   | Sidecar unwritable / unreadable          | published as null, never a per-pass "now"
 
@@ -530,9 +538,10 @@ function arrivalReplacedOf(data, videoFiles) {
  * published, each with a name and a size. That is what later tells the same
  * file coming back from a different one arriving, so a gap whose start was not
  * seen (the row was already without a video, or there is no row to say) is
- * not recorded, and the video that ends it moves nothing. The one gap that
- * starts with nothing lost is a folder's first sight: a new folder with no
- * video in it yet.
+ * not recorded, and the video that ends it moves nothing. The gap that
+ * starts here with nothing lost is a folder's first sight: a new folder with
+ * no video in it yet. (The unseen-gaps step starts gaps with nothing lost
+ * too, once per library, and not through this function.)
  *
  * @param {{videos: Array|null}|null} lastPublished
  * @param {string} now
@@ -563,7 +572,8 @@ function gapStartOf(lastPublished, now, { firstSight = false } = {}) {
  * file" is one of the same SIZE, whatever it is called now: two encodes do
  * not share a byte count, and a restore or a library manager may rename. A
  * file whose size could not be read may be one of the lost ones, so it is
- * never an arrival: the date moves on evidence, not on the lack of it.
+ * never an arrival, whatever the record lost: the date moves on evidence, not
+ * on the lack of it.
  *
  * @param {{since: string, lost: Array<{name: string, size: number}>}|null} gone
  * @param {Array<{name: string, size: number|null, landedAt?: number}>} videos
@@ -582,12 +592,11 @@ export function isVideoArrival(gone, videos, { now, graceMs }) {
   }
   const goneFor = endedAt - Date.parse(record.since);
   if (Number.isNaN(goneFor) || goneFor < graceMs) return false;
-  if (record.lost.length === 0) return true;
-  for (const video of videos) {
-    if (!Number.isFinite(video?.size)) return false;
-    if (record.lost.some(lost => lost.size === video.size)) return false;
-  }
-  return true;
+  // Before anything the record lost is looked at: a file that could not be
+  // read has no size and no landing time, and a record that lost nothing
+  // would otherwise take it for an arrival dated this scan.
+  if (videos.some(video => !Number.isFinite(video?.size))) return false;
+  return !videos.some(video => record.lost.some(lost => lost.size === video.size));
 }
 
 /**
@@ -607,10 +616,11 @@ export function isVideoArrival(gone, videos, { now, graceMs }) {
  *  - a folder found without a video whose row published none is in the gap
  *    its record describes, and the record stands;
  *  - a folder with no row has nothing to vouch for a record that names files
- *    (the database was rebuilt), and loses it. A first-sight record, the one
- *    with nothing lost, stands: only a new folder gets one, no row is needed
- *    to say what it lost, and it is what is left when the folder's first scan
- *    failed before it saved the row;
+ *    (the database was rebuilt), and loses it. A record with nothing lost
+ *    stands: no row is needed to say what it lost. A new folder gets one at
+ *    first sight, and it is what is left when that first scan failed before
+ *    it saved the row (the unseen-gaps step writes such records too, once
+ *    per library);
  *  - the gap ends in an arrival only when the row published none (and see
  *    isVideoArrival). A record beside a row that published a video is ended
  *    and moves nothing.
@@ -853,6 +863,71 @@ export async function recordEpisodeChanges({ dir, added = {}, arrived = {}, back
   else delete next.episodesGone;
   if (Object.keys(replaced).length > 0) next.episodesReplaced = sortedByKey(replaced);
   return writeIdentitySidecar(dir, next);
+}
+
+/**
+ * @removeAtVersion 1.1.0 The gap records of a library from before the arrival
+ * rule; delete this function, recordUnseenEpisodeGaps, the scanners'
+ * domain/unseen-gaps.mjs with its two calls, and their tests when the version
+ * reaches 1.1.0.
+ *
+ * Start the gap of a movie folder that is without a video and without a
+ * record at the scan that runs the unseen-gaps step: a gap no scan saw the
+ * start of, recorded all the same, once per library, by unseen-gaps.mjs.
+ *
+ * It starts now, with nothing lost, because nothing says when the video went
+ * or which file it was. So the first video to land in the folder after the
+ * grace period is an arrival whatever it is, the file that went included:
+ * that is the price of recording a gap without its start, and why no scan
+ * does it again after this one. A folder that has a record keeps it.
+ *
+ * @param {Object} params
+ * @param {string} params.dir - Absolute movie folder path
+ * @param {string} [params.now] - ISO timestamp (injectable for tests)
+ * @returns {Promise<'recorded'|'kept'|'no-sidecar'|'failed'>} `no-sidecar`
+ *   also for one that cannot be read; `failed` when the write did not land.
+ */
+export async function recordUnseenGap({ dir, now = new Date().toISOString() }) {
+  const { data } = await readIdentitySidecar(dir);
+  if (!data) return 'no-sidecar';
+  if (goneRecordOf(data.videoGone)) return 'kept';
+  const wrote = await writeIdentitySidecar(dir, { ...data, videoGone: { since: now, lost: [] } });
+  return wrote ? 'recorded' : 'failed';
+}
+
+/**
+ * @removeAtVersion 1.1.0 The episode half of recordUnseenGap; delete with it.
+ *
+ * The same for a show: every episode its sidecar knows, that its row does not
+ * publish and that has no gap record, starts its gap now with nothing lost.
+ * An episode the row publishes, and one already in a recorded gap, are left
+ * as they are.
+ *
+ * @param {Object} params
+ * @param {string} params.dir - Absolute show folder path
+ * @param {{has: (key: string) => boolean}} params.published
+ *        The coordinates the show's row publishes (the tv scanner's
+ *        publishedEpisodeVideos). A show whose row cannot say is not passed.
+ * @param {string} [params.now] - ISO timestamp (injectable for tests)
+ * @returns {Promise<{recorded: string[], failed: string[]}|null>} the
+ *   coordinates that now have a record they did not have, and the ones whose
+ *   record could not be written (all of them or none: it is one sidecar
+ *   write). Null when the show has no sidecar that can be read, so nothing
+ *   says which episodes it knows.
+ */
+export async function recordUnseenEpisodeGaps({ dir, published, now = new Date().toISOString() }) {
+  const { data } = await readIdentitySidecar(dir);
+  if (!data) return null;
+  const inGap = episodeGoneMapOf(data);
+  const unseen = Object.keys(episodeSeenMapOf(data))
+    .filter(key => !published.has(key) && !inGap[key])
+    .sort();
+  if (unseen.length === 0) return { recorded: [], failed: [] };
+  const wrote = await recordEpisodeChanges({
+    dir,
+    gone: Object.fromEntries(unseen.map(key => [key, { since: now, lost: [] }])),
+  });
+  return wrote ? { recorded: unseen, failed: [] } : { recorded: [], failed: unseen };
 }
 
 /**

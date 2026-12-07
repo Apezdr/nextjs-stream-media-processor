@@ -15,6 +15,7 @@ import {
   recordEpisodeMetadataAttempt,
   clearEpisodeMetadataMissing,
   clearEpisodeMetadataMissingForShow,
+  getLibraryState,
   setLibraryState,
   releaseDatabase
 } from '../../../sqliteDatabase.mjs';
@@ -345,6 +346,37 @@ export async function saveTVShow(
  */
 export async function saveLibraryCredits(value) {
   return setLibraryState(LIBRARY_CREDITS_KEY, value);
+}
+
+/**
+ * What a step that runs once per library left in this database when it ran
+ * (library_state holds a value under its key), or null when it has not run
+ * here.
+ *
+ * @removeAtVersion 1.1.0 Used only by domain/unseen-gaps.mjs; delete this
+ * function and markLibraryStepDone with that file when the version reaches
+ * 1.1.0, unless another once-per-library step uses them by then.
+ *
+ * @param {string} step - the step's library_state key
+ * @returns {Promise<Object|null>}
+ */
+export async function libraryStepRecord(step) {
+  return getLibraryState(step);
+}
+
+/**
+ * Record that a once-per-library step has run, with what it did. Like every
+ * library_state write that changes a value, it drops the cached /media bodies
+ * at their next clear point; they are built again with the same content.
+ *
+ * @removeAtVersion 1.1.0 The other half of libraryStepRecord; delete with it.
+ *
+ * @param {string} step - the step's library_state key
+ * @param {Object} summary - JSON-serializable, not null
+ * @returns {Promise<boolean>} whether the stored value changed
+ */
+export async function markLibraryStepDone(step, summary) {
+  return setLibraryState(step, summary);
 }
 
 /**
