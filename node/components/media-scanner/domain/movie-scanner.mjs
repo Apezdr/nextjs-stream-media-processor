@@ -49,6 +49,7 @@ import {
   kindHasBlurhash,
 } from './image-conventions.mjs';
 import { locateCreditsSidecar, creditsNeedsReread, CREDITS_FILE_NAME } from './credits-sidecar.mjs';
+import { recordUnseenMovieGapsOnce } from './unseen-gaps.mjs';
 
 const logger = createCategoryLogger('movie-scanner');
 
@@ -441,6 +442,11 @@ export async function scanMovies(db, dirPath, prefixPath, basePath, langMap, cur
   // Get the list of movies currently in the database
   const existingMovies = await getExistingMovies();
   const existingMovieNames = new Set(existingMovies.map(movie => movie.name));
+
+  // Once per library, before this scan writes a row: the folders the last scan
+  // published without a video and that have no gap record are given one, so
+  // their first video can be an arrival (unseen-gaps.mjs). Never throws.
+  await recordUnseenMovieGapsOnce({ moviesDir: dirPath, movies: existingMovies });
 
   // Bounded concurrency for movie processing (mirrors the season limiter in
   // tv-scanner.mjs). Each iteration can invoke ffprobe + mediainfo through

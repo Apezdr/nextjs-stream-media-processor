@@ -326,11 +326,15 @@ export async function initializeSchema(dbType, db) {
       `CREATE INDEX IF NOT EXISTS idx_media_identity_name ON media_identity_index(media_type, media_name);`
     );
 
-    // Library-wide values the scan computes that belong to no title, one row
-    // per key, each value JSON. Today the one key is 'credits': the library
-    // root's credits sidecar, which both manifests publish as
-    // `library.credits` (lib/libraryCredits.mjs). Recomputed from the media
-    // volume on every scan tick, so it is a cache like the title rows.
+    // Library-wide values that belong to no title, one row per key, each value
+    // JSON. 'credits' is the library root's credits sidecar, which both
+    // manifests publish as `library.credits` (lib/libraryCredits.mjs):
+    // recomputed from the media volume on every scan tick, so it is a cache
+    // like the title rows. The 'unseen-gaps:*' keys say that a step which
+    // runs once per library has run, with what it did. They are one of its
+    // two records of that; the other is a file in the library folder, which
+    // a rebuilt database is told from
+    // (components/media-scanner/domain/unseen-gaps.mjs).
     await db.exec(`
       CREATE TABLE IF NOT EXISTS library_state (
         key TEXT PRIMARY KEY,

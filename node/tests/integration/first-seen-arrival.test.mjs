@@ -209,6 +209,13 @@ beforeAll(async () => {
   db = await initializeDatabase();
   await scanMoviesOnce();
   await scanShowsOnce();
+  // The unseen-gaps step (media-scanner/domain/unseen-gaps.mjs) runs once per
+  // library, at its first scan with rows to look at. That is this second scan,
+  // which finds every folder without a video already holding a record. So what
+  // follows is a library the step is done with, and a gap nobody saw start
+  // stays unrecorded there.
+  await scanMoviesOnce();
+  await scanShowsOnce();
 
   for (const name of MOVIE_NAMES) initialMovieDates[name] = await movieFirstSeen(name);
   for (const key of ['S01E01', 'S01E02', 'S01E03', 'S01E04']) {

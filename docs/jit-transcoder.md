@@ -148,7 +148,8 @@ The date moves on evidence only:
   names. A folder found empty whose row published a video starts its gap at that scan, whatever
   record its sidecar already carries (a sidecar restored from a backup, a gap whose end could not
   be written). The gap ends in an arrival only when the row published no video. A new folder with
-  no video in it yet is the one gap that starts with nothing lost.
+  no video in it yet starts its gap with nothing lost (as do the gaps recorded once for a library
+  older than this rule, below).
 - **The gap runs to the moment the new file landed**, read from the file's change time, not to the
   scan that found it. A processor that was down for two days after it caught an upgrade mid-swap
   measures the eleven minutes the folder was empty.
@@ -161,9 +162,40 @@ The date moves on evidence only:
 | The same file (same size, under any name), however long it was gone | unchanged |
 | A file that cannot be read | unchanged |
 | A file that was already there before the gap began (another disk mounted in its place) | unchanged |
-| Any file, after a gap no scan saw the start of (the folder was already empty when this record began; the database was rebuilt) | unchanged |
+| Any file, after a gap no scan saw the start of (the folder was already empty when this record began; the database was rebuilt) | unchanged (but see a library older than this rule, below) |
 | Any file, in a folder whose row published a video last scan (a sidecar restored from a backup) | unchanged |
 | An episode whose coordinate two season folders hold ("Season 1" beside "Season 01") | unchanged |
+
+**A library that is older than this rule** holds titles that were already without a video when
+the rule arrived: a placeholder folder, an episode that was deleted. No scan saw those gaps
+start, so they had no record, and the first video to land there would have kept the old date.
+They are recorded once. One scan on a processor that has the step gives every such title a gap
+record that starts at that scan, with nothing lost (`"videoGone": { "since": "…", "lost": [] }`):
+a movie folder its row published without a video and that holds none, and an episode a show's
+sidecar knows that its row does not publish. From then on the rules above apply to them, with one
+difference: a record that names no file cannot tell the file that went, copied back, from a new
+one, so after the grace period either is an arrival. (A file that cannot be read is still never
+one, and neither is a file that was there before the record began.) The grace period for these
+titles runs from that scan.
+
+The step runs once per library, at the first scan that finds the library there. Until then it
+waits and records nothing: while the library folder cannot be read or holds none of the folders
+the database knows (a media mount that is not up, a disk being restored), while the database has
+no rows for the library (a new database runs it at its second scan, once the first has filled the
+rows), and while the media volume takes no write at all (tried again once an hour). That it ran
+is kept in two places, and either one is enough: a marker file in the library folder
+(`movies/.mediaid-unseen-gaps.json`, `tv/.mediaid-unseen-gaps.json`), written before any record,
+and a row in the database (`library_state`, keys `unseen-gaps:movies` and `unseen-gaps:tv`). A
+rebuilt database still has the marker, a library whose titles were moved to another folder still
+has the database, and whichever is missing is written again. Only a library that loses both runs
+the step a second time. A title the run could not look at (no sidecar that can be read, a folder
+that is not there or cannot be read, a show whose row publishes none of the videos its folder
+holds) and a record it could not write are named in the log (`unseen gaps (movies): …`,
+`unseen gaps (tv): …`) and are not tried again: they keep the date they have, as they did before
+the step existed. A marker that says `started` and nothing more is a run that did not finish, or
+whose result could not be written to it; the log says which. A library folder the processor may
+not write in takes no marker: the step runs all the same and only the database says so, which
+the log notes.
 
 A movie whose date an arrival has just moved publishes the date it replaced beside it:
 `mediaIdentity: { id, scheme, firstSeen, replacedFirstSeen }`. The key is there from the scan

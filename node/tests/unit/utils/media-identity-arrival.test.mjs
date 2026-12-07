@@ -137,9 +137,17 @@ describe('isVideoArrival', () => {
     expect(isVideoArrival(gone, [{ name: 'second.mkv', size: null }], later)).toBe(false);
   });
 
-  it('is an arrival without sizes when nothing went (a new folder that had no video yet)', () => {
+  it('is an arrival when nothing went (a new folder that had no video yet), whatever the file', () => {
     const placeholder = { since: SINCE, lost: [] };
-    expect(isVideoArrival(placeholder, [{ name: 'second.mkv', size: null }], later)).toBe(true);
+    expect(isVideoArrival(placeholder, [{ name: 'second.mkv', size: 200 }], later)).toBe(true);
+  });
+
+  it('is not an arrival when a size could not be read, though nothing went: an unreadable file is evidence of nothing', () => {
+    // It has no landing time either, so the gap would be measured to this scan.
+    const placeholder = { since: SINCE, lost: [] };
+    expect(isVideoArrival(placeholder, [{ name: 'second.mkv', size: null }], later)).toBe(false);
+    const videos = [{ name: 'second.mkv', size: 200, landedAt: Date.parse(later.now) }, { name: 'third.mkv', size: null }];
+    expect(isVideoArrival(placeholder, videos, later)).toBe(false);
   });
 
   it('is never an arrival without a gap record, with a malformed one, or without a video', () => {
