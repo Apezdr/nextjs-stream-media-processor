@@ -31,13 +31,14 @@ function memoryStore() {
 
 function recordingNotifier() {
   const sent = [];
-  let failingSince = null;
+  const callers = {};
   return {
     sent,
+    // Sync requests to the home frontend time out from this time on.
     failFrom: (time) => {
-      failingSince = time;
+      callers.sync = { failingSince: time, lastOkAt: null, cause: 'connect ETIMEDOUT 203.0.113.5:443', status: null, unreachable: true };
     },
-    homeStatus: () => ({ failingSince, url: 'https://home.example' }),
+    homeStatus: () => ({ url: 'https://home.example', pending: 0, callers: structuredClone(callers) }),
     send: async (alert, transition, channels) => {
       sent.push({ key: alert.key, transition, channels, severity: alert.severity });
       return Object.fromEntries(channels.map((channel) => [channel, true]));
@@ -145,13 +146,44 @@ describe('log alert manager', () => {
     expect(later.notifier.sent).toEqual([]);
   });
 
-  it("tells Discord, not the frontend, when the home frontend won't take alerts", async () => {
+  it("tells Discord, not the frontend, as critical, when calls to the home frontend don't get through", async () => {
     const t = setup();
     const manager = t.make();
     await manager.start();
     t.notifier.failFrom(Date.UTC(2026, 9, 19, 11, 50));
     await manager.tick();
-    expect(sends(t.notifier)).toEqual(['fired:warning:discord']);
+    expect(sends(t.notifier)).toEqual(['fired:critical:discord']);
+  });
+
+  it('neither resolves nor resends a home-frontend alert carried over a restart, and raises an old warning once the outage shows again', async () => {
+    const store = memoryStore();
+    const start = Date.UTC(2026, 9, 19, 12, 0, 30);
+    store.alerts.set('proc-1:home-frontend', {
+      _id: 'proc-1:home-frontend',
+      processorId: 'proc-1',
+      key: 'home-frontend',
+      rule: 'home-frontend',
+      severity: 'warning',
+      title: "The home frontend (https://home.example) hasn't accepted alerts for 300 minutes",
+      state: 'firing',
+      firedAt: new Date(start - 300 * MINUTE).toISOString(),
+      notified: { discord: new Date(start - 300 * MINUTE).toISOString() },
+      lastReminderAt: new Date(start - 60 * MINUTE).toISOString(),
+    });
+    const t = setup({ store, start });
+    const manager = t.make();
+    await manager.start();
+
+    await manager.tick();
+    t.advance(1);
+    t.notifier.failFrom(start + MINUTE);
+    await manager.tick();
+    expect(t.notifier.sent).toEqual([]);
+
+    t.advance(5);
+    await manager.tick();
+    expect(sends(t.notifier)).toEqual(['fired:critical:discord']);
+    expect(store.alerts.get('proc-1:home-frontend')).toMatchObject({ state: 'firing', severity: 'critical' });
   });
 
   it('carries firing alerts over a restart without sending or resolving them early', async () => {

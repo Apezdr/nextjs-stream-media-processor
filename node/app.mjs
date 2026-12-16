@@ -50,6 +50,7 @@ import { CURRENT_VERSION, getInfo } from "./infoManager.mjs";
 import { fileURLToPath } from "url";
 import { createCategoryLogger, createPythonLogger, logTally } from "./lib/logger.mjs";
 import { startLogAlerts } from "./lib/alerts/index.mjs";
+import { describeHomeError, homeReach } from "./lib/alerts/homeReach.mjs";
 import { describeWebhookId } from "./lib/webhookIdRedaction.mjs";
 import { createOrUpdateProcessQueue, finalizeProcessQueue, getActiveProcesses, getAllProcesses, getProcessesWithFilters, getProcessTrackingDb, markInProgressAsInterrupted, removeInProgressProcesses, updateProcessQueue } from "./sqlite/processTracking.mjs";
 import { createLibraryScanProgress } from "./lib/scanProgress.mjs";
@@ -842,13 +843,17 @@ async function autoSync() {
         { headers }
       );
 
+      // Every outcome feeds the home-frontend alert (lib/alerts/homeReach.mjs).
       if (response.status >= 200 && response.status < 300) {
+        homeReach.succeeded("sync");
         logger.info("Sync request completed successfully.");
         await updateLastSyncTime();
       } else {
+        homeReach.failed("sync", { response });
         logger.info(`Sync request failed with status code: ${response.status}`);
       }
     } catch (error) {
+      homeReach.failed("sync", error);
       const prefix = "Sync request failed: ";
 
       if (error.response && error.response.data) {
@@ -858,16 +863,12 @@ async function autoSync() {
         const unavailableMessage = `${process.env.FRONT_END_1}/api/authenticated/admin/sync is unavailable`;
         logger.error(`${prefix}${unavailableMessage}`);
         errorMessage = unavailableMessage;
-      } else if (error.code === "ECONNRESET") {
-        const connectionResetMessage =
-          "Connection was reset. Please try again later.";
-        logger.error(
-          `${prefix}${connectionResetMessage}` + 
-          JSON.stringify(error)
-        );
-        errorMessage = connectionResetMessage;
       } else {
-        logger.error(`${prefix}An unexpected error occurred. ` + JSON.stringify(error));
+        // The cause alone ("connect ETIMEDOUT 203.0.113.5:443"): the whole
+        // AxiosError as JSON hid it in a page of config.
+        const { cause } = describeHomeError(error);
+        logger.error(`${prefix}${cause}`);
+        errorMessage = cause;
       }
     }
   } else {

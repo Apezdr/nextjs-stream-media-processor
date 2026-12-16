@@ -7,6 +7,7 @@ import { describe, it, expect } from '@jest/globals';
 import { LogTally } from '../../../lib/alerts/tally.mjs';
 import { evaluateRules } from '../../../lib/alerts/rules.mjs';
 import { mergeAlertingSettings } from '../../../lib/alerts/settings.mjs';
+import { describeHomeError } from '../../../lib/alerts/homeReach.mjs';
 import { SECRETS_MASKED } from '../../../lib/logSecrets.mjs';
 
 const MINUTE = 60_000;
@@ -27,7 +28,7 @@ function setup({ scans = true } = {}) {
     log: (level, category, message, times = 1) => {
       for (let i = 0; i < times; i += 1) tally.record({ level, category, message });
     },
-    evaluate: ({ active = new Map(), newFingerprints = new Map(), home = { failingSince: null, url: null } } = {}) =>
+    evaluate: ({ active = new Map(), newFingerprints = new Map(), home = { url: null, pending: 0, callers: {} } } = {}) =>
       evaluateRules({ snapshot: tally.snapshot(), active, newFingerprints, home, rules }),
   };
 }
@@ -146,12 +147,59 @@ describe('secret in a log line', () => {
 });
 
 describe('home frontend', () => {
-  it('warns once deliveries have failed for 5 minutes', () => {
+  // The 2026-12-15 outage: the server couldn't reach its own public address.
+  const timedOut = Object.assign(new Error('connect ETIMEDOUT 203.0.113.5:443'), { code: 'ETIMEDOUT' });
+  const failingFor = (minutes, failure) => ({ failingSince: START - minutes * MINUTE, lastOkAt: null, ...describeHomeError(failure) });
+  const working = { failingSince: null, lastOkAt: START - MINUTE, cause: null, status: null, unreachable: false };
+  const home = (callers, pending = 0) => ({ url: 'https://home.example', pending, callers });
+  const only = (firing) => [...firing.values()][0];
+
+  it('is critical once sync requests have had no answer for 5 minutes, and says why and where to look', () => {
     const t = setup();
-    expect(keys(t.evaluate({ home: { failingSince: START - 2 * MINUTE, url: 'https://home' } }))).toEqual([]);
-    expect([...t.evaluate({ home: { failingSince: START - 6 * MINUTE, url: 'https://home' } }).values()][0]).toMatchObject({
+    expect(keys(t.evaluate({ home: home({ sync: failingFor(4, timedOut) }) }))).toEqual([]);
+    const alert = only(t.evaluate({ home: home({ sync: failingFor(6, timedOut) }) }));
+    expect(alert).toMatchObject({
       key: 'home-frontend',
-      severity: 'warning',
+      severity: 'critical',
+      title: "This server hasn't reached the home frontend (https://home.example) in 6 minutes: connect ETIMEDOUT 203.0.113.5:443",
+      firstSeen: new Date(START - 6 * MINUTE).toISOString(),
     });
+    expect(alert.detail).toContain("Sync requests are failing, so new media isn't reaching the site.");
+    expect(alert.detail).toContain('NAT loopback');
+    expect(alert.detail).not.toContain('Alert deliveries');
+  });
+
+  it('names a refusal and its fix: alert deliveries turned away with HTTP 401', () => {
+    const t = setup();
+    const alert = only(t.evaluate({ home: home({ alerts: failingFor(7, { response: { status: 401 } }), sync: working }, 3) }));
+    expect(alert.severity).toBe('critical');
+    expect(alert.title).toBe('The home frontend (https://home.example) has refused alert deliveries for 7 minutes: HTTP 401');
+    expect(alert.detail).toContain('Alert deliveries are failing (3 waiting)');
+    expect(alert.detail).toContain('WEBHOOK_ID_1');
+    expect(alert.detail).not.toContain('NAT loopback');
+  });
+
+  it('with both failing, times it from the first and leads with the call that got no answer', () => {
+    const t = setup();
+    const alert = only(t.evaluate({ home: home({ alerts: failingFor(9, { response: { status: 502 } }), sync: failingFor(6, timedOut) }) }));
+    expect(alert.title).toMatch(/hasn't reached .* in 9 minutes: connect ETIMEDOUT/);
+    expect(alert.detail).toContain('Sync requests are failing');
+    expect(alert.detail).toContain('Alert deliveries are failing (0 waiting)');
+  });
+
+  it('keeps an alert carried over a restart until a call gets through or it has watched for twice the threshold', () => {
+    const carried = { key: 'home-frontend', rule: 'home-frontend', severity: 'critical', title: 'carried title', detail: 'carried detail', firstSeen: '2026-10-19T08:00:00.000Z' };
+    const active = new Map([['home-frontend', carried]]);
+
+    const restarted = setup();
+    expect(only(restarted.evaluate({ active, home: home({}) }))).toMatchObject({ severity: 'critical', title: 'carried title', detail: 'carried detail' });
+    // The first call since the restart failed, but not for 5 minutes yet: still carried.
+    expect(keys(restarted.evaluate({ active, home: home({ sync: failingFor(1, timedOut) }) }))).toEqual(['home-frontend']);
+    // A call got through: over.
+    expect(keys(restarted.evaluate({ active, home: home({ sync: working }) }))).toEqual([]);
+
+    const silent = setup();
+    silent.advance(10);
+    expect(keys(silent.evaluate({ active, home: home({}) }))).toEqual([]);
   });
 });
