@@ -32,7 +32,7 @@ function firingAfterBurst(category) {
     snapshot: tally.snapshot(),
     active: new Map(),
     newFingerprints,
-    home: { failingSince: null, url: null },
+    home: { url: null, pending: 0, callers: {} },
     rules: DEFAULT_ALERTING.rules,
   });
   return { tally, rules: [...firing.values()].map((alert) => alert.rule).filter((rule) => FINGERPRINT_RULES.includes(rule)) };

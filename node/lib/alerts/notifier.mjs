@@ -11,12 +11,13 @@
  *
  * Channels are independent: a frontend that is down never holds up Discord.
  * Failed frontend deliveries are kept (the newest 50) and retried each tick;
- * how long they have been failing feeds the home-frontend rule, which goes to
- * Discord.
+ * each delivery's outcome goes to homeReach (lib/alerts/homeReach.mjs), which
+ * feeds the home-frontend rule, which goes to Discord.
  */
 
 import axios from 'axios';
 import { COLORS, EMOJI, truncate } from './embedStyle.mjs';
+import { homeReach } from './homeReach.mjs';
 
 const MAX_PENDING = 50;
 const TIMEOUT_MS = 5000;
@@ -31,9 +32,14 @@ export function alertEmbed(alert, transition, serverLabel) {
     fields.push({ name: 'Count', value: alert.windowMinutes ? `${alert.count} in ${alert.windowMinutes} min` : String(alert.count), inline: true });
   }
   if (alert.firedAt) fields.push({ name: 'Since', value: `<t:${Math.floor(Date.parse(alert.firedAt) / 1000)}:R>`, inline: true });
+  const description = alert.detail
+    ? truncate(alert.detail, 4096)
+    : alert.fp
+      ? `Fingerprint \`${alert.fp}\`: search the Logs page for it to see the lines.`
+      : undefined;
   return {
     title: truncate(`${EMOJI[resolved ? 'resolved' : alert.severity] ?? ''} ${label}: ${alert.title}`, 256),
-    description: alert.fp ? `Fingerprint \`${alert.fp}\`: search the Logs page for it to see the lines.` : undefined,
+    description,
     color: COLORS[resolved ? 'resolved' : alert.severity] ?? COLORS.info,
     fields,
     timestamp: new Date().toISOString(),
@@ -44,11 +50,10 @@ export function alertEmbed(alert, transition, serverLabel) {
  * @param {object} options
  * @param {{ sendDiscordEmbed(embed: object): Promise<boolean> }} options.notificationManager
  * @param {{ id: string, label: string }} options.processor
- * @param {() => number} [options.now]
+ * @param {ReturnType<import('./homeReach.mjs').createHomeReach>} [options.reach]
  */
-export function createAlertNotifier({ notificationManager, processor, http = axios, now = () => Date.now() }) {
+export function createAlertNotifier({ notificationManager, processor, http = axios, reach = homeReach }) {
   const pending = [];
-  let failingSince = null;
 
   const home = () => ({
     url: process.env.FRONT_END_1 ? process.env.FRONT_END_1.replace(/\/+$/, '') : null,
@@ -64,11 +69,11 @@ export function createAlertNotifier({ notificationManager, processor, http = axi
         timeout: TIMEOUT_MS,
       });
       const ok = response.status >= 200 && response.status < 300;
-      if (ok) failingSince = null;
-      else failingSince ??= now();
+      if (ok) reach.succeeded('alerts');
+      else reach.failed('alerts', { response });
       return ok;
-    } catch {
-      failingSince ??= now();
+    } catch (error) {
+      reach.failed('alerts', error);
       return false;
     }
   }
@@ -76,8 +81,9 @@ export function createAlertNotifier({ notificationManager, processor, http = axi
   const payloadOf = (alert, transition) => ({ alert, transition, processor });
 
   return {
+    /** For the home-frontend rule: the URL, deliveries waiting, and every caller's outcome. */
     homeStatus() {
-      return { failingSince, url: home().url };
+      return { url: home().url, pending: pending.length, callers: reach.status() };
     },
 
     /** @returns {Promise<{ discord: boolean, frontend: boolean }>} which channels took it */

@@ -38,8 +38,8 @@ function fingerprintsIn(minutes) {
   return totals;
 }
 
-function alertOf({ key, rule, severity, title, category = null, fp = null, template = null, count = null, windowMinutes = null, firstSeen = null, lastSeen = null }) {
-  return { key, rule, severity, title, category, area: areaOf(category), fp, template, count, windowMinutes, firstSeen, lastSeen };
+function alertOf({ key, rule, severity, title, detail = null, category = null, fp = null, template = null, count = null, windowMinutes = null, firstSeen = null, lastSeen = null }) {
+  return { key, rule, severity, title, detail, category, area: areaOf(category), fp, template, count, windowMinutes, firstSeen, lastSeen };
 }
 
 const activeOfRule = (active, rule) => [...active.values()].filter((alert) => alert.rule === rule);
@@ -258,17 +258,72 @@ function secrets({ snapshot }, config, firing) {
   }
 }
 
-/** The home frontend has been refusing alert deliveries for a while. */
-function homeFrontend({ snapshot, home }, config, firing) {
-  if (!home?.failingSince || snapshot.now - home.failingSince < config.minutes * MINUTE) return;
+const HOME_CALLERS = { sync: 'sync requests', alerts: 'alert deliveries' };
+
+/** What the home-frontend alert says under its title: what is failing, and where to look. */
+function homeDetail(failing, worst, pending) {
+  const lines = [];
+  if (failing.some(([caller]) => caller === 'sync')) lines.push("Sync requests are failing, so new media isn't reaching the site.");
+  if (failing.some(([caller]) => caller === 'alerts')) {
+    lines.push(`Alert deliveries are failing (${pending} waiting). Warnings go only to the frontend, so they reach no one until it's back.`);
+  }
+  if (worst.unreachable) {
+    lines.push(
+      "No answer at all: this server's network can't reach that address. If the site works from outside, the usual cause is a router " +
+        "that doesn't loop its own public address back inside (NAT loopback). On this network, answer the frontend's name with its " +
+        'LAN address (split DNS), or set FRONT_END_1 to an address this server can reach.'
+    );
+  } else if (worst.status === 401 || worst.status === 403) {
+    lines.push("The frontend refused this server's webhook ID: check WEBHOOK_ID_1 against the frontend's settings.");
+  } else if (worst.status >= 500) {
+    lines.push('The frontend answers with errors: check its logs.');
+  }
+  return lines.join('\n');
+}
+
+/**
+ * This processor can't get its calls through to the home frontend: sync
+ * requests (a heartbeat every 3 minutes while auto sync is on) or alert
+ * deliveries. Critical, because while it lasts no new media reaches the site
+ * and warnings, which go only to the frontend, reach no one.
+ *
+ * Call outcomes live in memory, so after a restart there are none yet: an
+ * alert carried over from Mongo stays until a call gets through, or until the
+ * rule has watched for twice its threshold.
+ */
+function homeFrontend({ snapshot, active, home, observedMinutes }, config, firing) {
+  const callers = home?.callers ?? {};
+  const failing = Object.entries(callers).filter(
+    ([, state]) => state.failingSince !== null && snapshot.now - state.failingSince >= config.minutes * MINUTE
+  );
+  if (failing.length === 0) {
+    const carried = active.get('home-frontend');
+    const answered = Object.values(callers).some((state) => state.lastOkAt !== null);
+    if (carried && !answered && observedMinutes < 2 * config.minutes) {
+      firing.set(
+        'home-frontend',
+        alertOf({ key: 'home-frontend', rule: 'home-frontend', severity: carried.severity, title: carried.title, detail: carried.detail ?? null, firstSeen: carried.firstSeen })
+      );
+    }
+    return;
+  }
+
+  const since = Math.min(...failing.map(([, state]) => state.failingSince));
+  const minutes = Math.round((snapshot.now - since) / MINUTE);
+  const [, worst] = failing.find(([, state]) => state.unreachable) ?? failing[0];
+  const url = home.url ?? 'FRONT_END_1';
+  const title = worst.unreachable
+    ? `This server hasn't reached the home frontend (${url}) in ${minutes} minutes: ${worst.cause}`
+    : `The home frontend (${url}) has refused ${failing.map(([caller]) => HOME_CALLERS[caller] ?? caller).join(' and ')} for ${minutes} minutes: ${worst.cause}`;
   firing.set(
     'home-frontend',
     alertOf({
       key: 'home-frontend',
       rule: 'home-frontend',
-      severity: 'warning',
-      title: `The home frontend (${home.url ?? 'FRONT_END_1'}) hasn't accepted alerts for ${Math.round((snapshot.now - home.failingSince) / MINUTE)} minutes`,
-      firstSeen: new Date(home.failingSince).toISOString(),
+      severity: 'critical',
+      title,
+      detail: homeDetail(failing, worst, home.pending ?? 0),
+      firstSeen: new Date(since).toISOString(),
     })
   );
 }
@@ -278,7 +333,8 @@ function homeFrontend({ snapshot, home }, config, firing) {
  * @param {ReturnType<import('./tally.mjs').LogTally['snapshot']>} input.snapshot
  * @param {Map<string, object>} input.active the alerts firing now, by key
  * @param {Map<string, object>} input.newFingerprints fingerprints first seen by this processor recently
- * @param {{ failingSince: number | null, url: string | null }} input.home alert delivery to the home frontend
+ * @param {{ url: string | null, pending: number, callers: Record<string, { failingSince: number | null, lastOkAt: number | null, cause: string | null, status: number | null, unreachable: boolean }> }} input.home
+ *   calls to the home frontend (lib/alerts/homeReach.mjs), through the notifier's homeStatus()
  * @param {object} input.rules thresholds (lib/alerts/settings.mjs DEFAULT_ALERTING.rules)
  * @returns {Map<string, object>} the alerts that should be firing, by key
  */
