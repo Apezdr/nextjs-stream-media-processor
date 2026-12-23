@@ -6,6 +6,7 @@ import { scheduleJob } from 'node-schedule';
 import { enqueueTask, TaskType, getTaskStatus } from '../lib/taskManager.mjs';
 import { authenticateWebhookOrUser } from '../middleware/auth.mjs';
 import { getNotificationManager } from '../integrations/index.mjs';
+import { createSystemAlertPolicy } from '../lib/systemAlertPolicy.mjs';
 
 const logger = createCategoryLogger('systemStatusRoutes');
 const isDebugMode = process.env.DEBUG === 'TRUE';
@@ -28,8 +29,14 @@ const statusCache = {
 // Cache TTL in milliseconds (60 seconds for general requests)
 const CACHE_TTL = 60 * 1000;
 
+// Channels whose failed delivery is tried again at the next check. A frontend
+// isn't one: it polls /api/system-status, so it has the status anyway.
+const RETRIED_CHANNEL_TYPES = new Set(['discord', 'discord_bot']);
+
 /**
- * Initialize and configure system status routes
+ * Initialize and configure system status routes. Call it once per process:
+ * it also starts the scheduled status check, with its own incident and
+ * notifications, so a second call sends every notification twice.
  * @returns {object} Configured Express router
  */
 export function setupSystemStatusRoutes() {
@@ -102,21 +109,9 @@ if (isDebugMode) {
 // Track active system incidents
 let currentIncident = null;
 
-// Track the last time we sent a notification for each status level
-// This prevents sending too many notifications in a short period
-const lastNotificationTime = {
-  elevated: 0,
-  heavy: 0,
-  critical: 0
-};
-
-// Minimum time between notifications (in milliseconds)
-const NOTIFICATION_COOLDOWN = {
-  elevated: 10 * 60 * 1000, // 10 minutes for elevated
-  heavy: 5 * 60 * 1000,     // 5 minutes for heavy
-  critical: 2 * 60 * 1000   // 2 minutes for critical
-};
-
+// Decides which status checks are worth a notification
+const alertPolicy = createSystemAlertPolicy();
+let sendingNotification = false;
 
 /**
  * Updates incident tracking based on current system status
@@ -127,8 +122,8 @@ function updateIncidentStatus(systemStatus) {
   
   // If we have a heavy or critical status, create or update incident
   if (systemStatus.status === 'heavy' || systemStatus.status === 'critical') {
-    if (!currentIncident) {
-      // Create new incident
+    if (!currentIncident || currentIncident.status === 'resolved') {
+      // Create new incident (a resolved one stays as it ended)
       currentIncident = {
         id: `incident-${Date.now()}`,
         startTime: now.toISOString(),
@@ -171,7 +166,7 @@ function updateIncidentStatus(systemStatus) {
     }
   } 
   // If status returns to normal, resolve the incident if one exists
-  else if (systemStatus.status === 'normal' && currentIncident) {
+  else if (systemStatus.status === 'normal' && currentIncident && currentIncident.status !== 'resolved') {
     currentIncident.status = 'resolved';
     currentIncident.resolvedTime = now.toISOString();
     
@@ -198,10 +193,13 @@ function updateIncidentStatus(systemStatus) {
     logger.info(`Incident ${currentIncident.id} resolved`);
     
     // Keep the resolved incident visible for a period, then clear it
+    const resolvedIncident = currentIncident;
     setTimeout(() => {
+      // A new incident may have taken its place
+      if (currentIncident !== resolvedIncident) return;
       currentIncident = null;
       logger.debug('Cleared resolved incident from memory');
-    }, 30 * 60 * 1000); // 30 minutes
+    }, 30 * 60 * 1000).unref(); // 30 minutes
   }
 }
 
@@ -267,36 +265,40 @@ router.get('/system-status', authenticateWebhookOrUser, async (req, res) => {
 });
 
 /**
- * Send system status notifications to all configured platforms (frontends, Discord, etc.)
- * Uses the NotificationManager to handle multi-platform notifications
- * @param {string} status System status level
- * @param {string} message Detailed status message
- * @param {object} statusData Complete status information
+ * Notify the configured platforms (frontends, Discord) when this status check
+ * calls for it: see lib/systemAlertPolicy.mjs.
+ * @param {Array<object>} causes What is constrained, and how badly
+ * @param {object} systemStatus Complete status information
  */
-async function checkAndSendNotification(status, message, statusData) {
+async function notifyIfNeeded(causes, systemStatus) {
+  const announcement = alertPolicy.observe({
+    causes,
+    status: systemStatus.status,
+    message: systemStatus.message,
+    now: Date.now()
+  });
+  // One delivery at a time: a request can refresh the status while the
+  // scheduled check is still sending. What is left goes out at the next check.
+  if (!announcement || sendingNotification) return;
+
+  sendingNotification = true;
   try {
     const results = await notificationManager.sendNotifications(
-      status,
-      message,
-      statusData,
+      announcement.status,
+      announcement.message,
+      systemStatus,
       currentIncident,
       process.env.FILE_SERVER_NODE_URL || 'unknown',
-      lastNotificationTime,
-      NOTIFICATION_COOLDOWN
+      announcement.channels
     );
-    
-    if (results.sent > 0) {
-      logger.info(`Notifications sent: ${results.sent} successful, ${results.failed} failed, ${results.skipped} skipped`);
-    } else if (results.skipped > 0) {
-      if (isDebugMode) {
-        logger.debug(`All notifications skipped (cooldown period active)`);
-      }
-    }
-    
-    return results;
-  } catch (error) {
-    logger.error(`Error in notification system: ${error.message}`);
-    throw error;
+    const undelivered = results.failedChannels.filter(channel => RETRIED_CHANNEL_TYPES.has(channel.type));
+    alertPolicy.settle(announcement, undelivered);
+    logger.info(
+      `Notifications sent (${announcement.kind}): ${results.sent} successful, ${results.failed} failed` +
+      (undelivered.length > 0 ? `, ${undelivered.length} to retry` : '')
+    );
+  } finally {
+    sendingNotification = false;
   }
 }
 
@@ -415,32 +417,30 @@ async function refreshSystemStatus() {
     : null;
   const worstDriveLevel = worstDrive ? getDriveLevel(worstDrive) : 'normal';
 
-  // Determine overall status
-  let status = 'normal';
-  let message = 'System is operating normally.';
+  // Everything that is monitored, each with its own level
+  const getUsageLevel = (value, resource) =>
+    ['critical', 'heavy', 'elevated'].find(level => value >= THRESHOLDS[level][resource]) ?? 'normal';
+  const causes = [
+    ...(MONITOR_CPU ? [{ key: 'cpu', label: 'CPU', level: getUsageLevel(cpuUsagePercent, 'cpu') }] : []),
+    ...(MONITOR_MEMORY ? [{ key: 'memory', label: 'Memory', level: getUsageLevel(memUsagePercent, 'memory') }] : []),
+    ...relevantDrives.map(drive => ({
+      key: `drive:${drive.mount}`,
+      label: `Drive ${drive.mount}`,
+      level: getDriveLevel(drive)
+    }))
+  ];
 
-  if (
-    (MONITOR_CPU && cpuUsagePercent >= THRESHOLDS.critical.cpu) ||
-    (MONITOR_MEMORY && memUsagePercent >= THRESHOLDS.critical.memory) ||
-    worstDriveLevel === 'critical'
-  ) {
-    status = 'critical';
-    message = 'System resources are critically constrained. User experience will be degraded.';
-  } else if (
-    (MONITOR_CPU && cpuUsagePercent >= THRESHOLDS.heavy.cpu) ||
-    (MONITOR_MEMORY && memUsagePercent >= THRESHOLDS.heavy.memory) ||
-    worstDriveLevel === 'heavy'
-  ) {
-    status = 'heavy';
-    message = 'System is under heavy load. User experience may be affected.';
-  } else if (
-    (MONITOR_CPU && cpuUsagePercent >= THRESHOLDS.elevated.cpu) ||
-    (MONITOR_MEMORY && memUsagePercent >= THRESHOLDS.elevated.memory) ||
-    worstDriveLevel === 'elevated'
-  ) {
-    status = 'elevated';
-    message = 'System is under moderate load but operating normally.';
-  }
+  // The overall status is the worst of them
+  const status = causes.reduce(
+    (worst, cause) => (levelOrder[cause.level] > levelOrder[worst] ? cause.level : worst),
+    'normal'
+  );
+  const message = {
+    normal: 'System is operating normally.',
+    elevated: 'System is under moderate load but operating normally.',
+    heavy: 'System is under heavy load. User experience may be affected.',
+    critical: 'System resources are critically constrained. User experience will be degraded.'
+  }[status];
 
   // Build detailed message
   let detailedMessage = message;
@@ -534,19 +534,14 @@ async function refreshSystemStatus() {
   // Log system status for monitoring
   if (status !== 'normal') {
     logger.info(`System status: ${status} - ${detailedMessage}`);
-    
-    // Check if we need to send a push notification
-    const isCriticalChange = status === 'critical' || status === 'heavy';
-    if (isCriticalChange) {
-      // Don't await to prevent blocking
-      checkAndSendNotification(status, detailedMessage, systemStatus)
-        .catch(error => {
-          logger.error(`Error sending notification: ${error.message}`);
-        });
-    }
   } else if (isDebugMode) {
     logger.debug(`System status: ${status}`);
   }
+
+  // Don't await to prevent blocking
+  notifyIfNeeded(causes, systemStatus).catch(error => {
+    logger.error(`Error sending notification: ${error.message}`);
+  });
   
   return systemStatus;
 }
@@ -650,5 +645,3 @@ router.get('/tasks', authenticateWebhookOrUser, async (req, res) => {
 
   return router;
 }
-
-export default setupSystemStatusRoutes();

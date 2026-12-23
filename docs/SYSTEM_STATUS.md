@@ -124,7 +124,20 @@ The response includes:
 
 The public `GET /api/health` endpoint was removed in P2: it had no caller and no container healthcheck used it. Use `GET /` for a liveness ping, or `/api/system-status` for the status itself.
 
-`POST /api/trigger-system-status` was removed in P3: nothing called it (the Discord bot's client method that named it ran only from a `getSystemStatus(true)` call that did not exist). Notifications are sent only by the scheduled status check, when it finds the status `heavy` or `critical` (subject to the notification cooldowns).
+`POST /api/trigger-system-status` was removed in P3: nothing called it (the Discord bot's client method that named it ran only from a `getSystemStatus(true)` call that did not exist). See [When notifications are sent](#when-notifications-are-sent).
+
+## When notifications are sent
+
+The status is checked every minute. A `heavy` or `critical` reading is one problem for as long as it lasts, and it is announced:
+
+- when it **starts**
+- when it **gets worse**: a level goes from `heavy` to `critical`, or something else (CPU, memory, another drive) becomes `heavy` or `critical` too
+- every **12 hours** while it lasts, as a reminder
+- when it has **cleared**, after 15 minutes without a `heavy` or `critical` reading
+
+A Discord message that fails is tried again at every check until it gets through. A frontend gets one attempt per announcement, since it also polls `/api/system-status`. The state is kept in memory, so a restart during a problem announces it once more.
+
+The rules are in `node/lib/systemAlertPolicy.mjs`.
 
 ## Memory Optimization
 
