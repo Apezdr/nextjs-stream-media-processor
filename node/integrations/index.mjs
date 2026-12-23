@@ -132,33 +132,21 @@ export class NotificationManager {
   }
   
   /**
-   * Send system status notification to all configured channels
+   * Send system status notification to the configured channels. When to send
+   * is the caller's decision (lib/systemAlertPolicy.mjs).
    * @param {string} status - System status level (normal, elevated, heavy, critical)
    * @param {string} message - Detailed status message
    * @param {object} statusData - Complete status information with metrics
    * @param {object} incident - Current incident information (if any)
    * @param {string} serverUrl - Server URL for identification
-   * @param {object} cooldowns - Cooldown tracker object (lastNotificationTime)
-   * @param {object} cooldownLimits - Cooldown limits by status level
-   * @returns {Promise<object>} Results summary
+   * @param {object[]|null} onlyChannels - Send to these channels only (a retry); null for all
+   * @returns {Promise<{ sent: number, failed: number, failedChannels: object[] }>} Results summary
    */
-  async sendNotifications(status, message, statusData, incident, serverUrl, cooldowns, cooldownLimits) {
-    const channels = this.getNotificationChannels();
+  async sendNotifications(status, message, statusData, incident, serverUrl, onlyChannels = null) {
+    const channels = onlyChannels ?? this.getNotificationChannels();
     
     if (channels.length === 0) {
-      return { sent: 0, failed: 0, skipped: 0 };
-    }
-    
-    // Check global cooldown for this status level
-    const now = Date.now();
-    const cooldownLimit = cooldownLimits[status] || Infinity;
-    const timeSinceLastNotification = now - (cooldowns[status] || 0);
-    
-    if (timeSinceLastNotification < cooldownLimit) {
-      if (isDebugMode) {
-        logger.debug(`Skipping ${status} notifications - still in cooldown period (${Math.round((cooldownLimit - timeSinceLastNotification) / 1000)}s remaining)`);
-      }
-      return { sent: 0, failed: 0, skipped: channels.length };
+      return { sent: 0, failed: 0, failedChannels: [] };
     }
     
     logger.info(`Sending ${status} notifications to ${channels.length} channel(s)`);
@@ -172,20 +160,17 @@ export class NotificationManager {
     );
     
     const results = await Promise.allSettled(promises);
-    const successful = results.filter(r => r.status === 'fulfilled' && r.value?.success).length;
-    const failed = results.filter(r => r.status === 'rejected' || (r.status === 'fulfilled' && !r.value?.success)).length;
+    const failedChannels = channels.filter((_, i) => !(results[i].status === 'fulfilled' && results[i].value?.success));
+    const successful = channels.length - failedChannels.length;
     
     if (successful > 0) {
-      // Update cooldown timestamp if at least one notification succeeded
-      cooldowns[status] = now;
       logger.info(`Successfully sent notifications to ${successful} of ${channels.length} channel(s)`);
     }
     
     return {
       sent: successful,
-      failed: failed,
-      skipped: 0,
-      total: channels.length
+      failed: failedChannels.length,
+      failedChannels
     };
   }
   
