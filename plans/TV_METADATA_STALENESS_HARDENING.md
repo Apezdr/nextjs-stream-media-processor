@@ -7,7 +7,7 @@ The movie sync path was recently hardened against three "frontend shows stale/wr
 This work spans **two repos**:
 
 - **This repo** — `nextjs-stream-media-processor` (backend / scanner / Express API / SQLite). The hash-generation, metadata-URL, and cache-bust changes live here.
-- **Frontend** — `nextjs-stream` (sibling repo, `C:\Users\Adrum\Documents\github\nextjs-stream`). The sync-gate / stamping changes live there; a companion plan is at `nextjs-stream/plans/tv-metadata-staleness-hardening.md`.
+- **Frontend** — `nextjs-stream` (sibling repo, `../nextjs-stream`). The sync-gate / stamping changes live there; a companion plan is at `nextjs-stream/plans/tv-metadata-staleness-hardening.md`.
 
 No TV symptom has been *reported* yet — this is preventative, the TV analogue of the movie fixes already shipped. Recommended ordering: **Phase 1 (show-level) first**, **Phase 2 (episode-level) second**. Run **Phase 0 detection** first to see if anything is already stuck.
 
@@ -131,7 +131,7 @@ Seasons source metadata inline from the parent show (`SeasonSyncService` ~L175-2
 
 ## Testing & rollout
 
-1. **This repo**: `node --check` the edited `.mjs` files; rebuild + redeploy the media-processor image (container on 192.168.1.39).
+1. **This repo**: `node --check` the edited `.mjs` files; rebuild + redeploy the media-processor container.
 2. **Frontend**: `npx tsc --noEmit` (must stay at 0 errors); deploy `nextjs-stream`.
 3. **Functional validation**: pick a test show, change its `tmdb_id` in `tmdb.config`, let the scanner regenerate, confirm `FlatTVShows.metadata.id` updates on the next sync (and the show page reflects it after the frontend's ~2-min render cache).
 4. **Reconciliation**: for any shows/episodes found divergent in Phase 0 (or post-deploy), `$unset syncHash` + `metadataHash` on the affected `FlatTVShows` / `FlatEpisodes` docs so the next sync re-pulls fresh.
