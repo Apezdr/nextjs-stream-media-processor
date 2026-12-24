@@ -117,6 +117,8 @@ The response includes:
 - `incident`: Information about ongoing incidents (if any)
 - `timestamp`: When the status was generated
 
+A reading is taken every minute, and a request is answered from the last one right away. If that one is more than a minute old, a new one is taken in the background for the next request. Only when there is no reading yet, or the last one is more than 5 minutes old, does the request wait for a new one, which can take several seconds on a busy machine.
+
 **Headers:**
 - `ETag`: For conditional requests
 - `Cache-Control`: Caching guidelines

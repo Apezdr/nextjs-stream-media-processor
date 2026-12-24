@@ -29,6 +29,17 @@ const statusCache = {
 // Cache TTL in milliseconds (60 seconds for general requests)
 const CACHE_TTL = 60 * 1000;
 
+// How old a reading may be and still be the answer. Taking a new one runs
+// several system commands and waits a second between two disk samples, which
+// takes several seconds on a busy machine, and a client that gives up first
+// reports this server as unreachable. So a request gets the last reading while
+// a new one is taken. One older than this no longer says how the system is
+// doing: the request waits for the new one.
+const MAX_READING_AGE = 5 * 60 * 1000;
+
+// The reading being taken now: { promise, startedAt }, or null
+let readingInProgress = null;
+
 // Channels whose failed delivery is tried again at the next check. A frontend
 // isn't one: it polls /api/system-status, so it has the status anyway.
 const RETRIED_CHANNEL_TYPES = new Set(['discord', 'discord_bot']);
@@ -211,21 +222,19 @@ function updateIncidentStatus(systemStatus) {
 router.get('/system-status', authenticateWebhookOrUser, async (req, res) => {
   try {
 
-    // Check for If-None-Match header for conditional requests
-    const requestEtag = req.headers['if-none-match'];
-    
-    // Use cached response if it's fresh and ETag matches
-    if (
-      statusCache.data &&
-      Date.now() - statusCache.timestamp < CACHE_TTL &&
-      requestEtag === statusCache.etag
-    ) {
-      // Return 304 Not Modified if ETag matches
-      return res.status(304).end();
-    }
+    const age = Date.now() - statusCache.timestamp;
+    if (statusCache.data && age < MAX_READING_AGE) {
+      // Due for a new one: take it for the next request, don't make this one wait
+      if (age >= CACHE_TTL) {
+        refreshSystemStatus().catch(error => {
+          logger.error(`Error refreshing system status: ${error.message}`);
+        });
+      }
 
-    // Use cached response if it's fresh (but client doesn't have it yet)
-    if (statusCache.data && Date.now() - statusCache.timestamp < CACHE_TTL) {
+      if (req.headers['if-none-match'] === statusCache.etag) {
+        return res.status(304).end();
+      }
+
       res.set('ETag', statusCache.etag);
       res.set('Cache-Control', 'public, max-age=15'); // 15 seconds
       
@@ -238,7 +247,7 @@ router.get('/system-status', authenticateWebhookOrUser, async (req, res) => {
       return res.json(responseWithIncident);
     }
 
-    // Cache is stale or doesn't exist - refresh it using shared function
+    // No reading yet, or one too old to pass on: wait for a new one
     await refreshSystemStatus();
     
     // Retrieve the freshly updated cache
@@ -357,11 +366,28 @@ function formatBytes(bytes) {
 }
 
 /**
- * Shared function to refresh system status metrics and update cache
- * Used by both the API endpoint and the scheduled background job
+ * Take a new reading, or join the one being taken. Used by both the API
+ * endpoint and the scheduled background job. A reading that has not come back
+ * within CACHE_TTL is not joined: a stuck command would hold up every later one.
  * @returns {Promise<object>} The complete system status object
  */
-async function refreshSystemStatus() {
+function refreshSystemStatus() {
+  if (readingInProgress && Date.now() - readingInProgress.startedAt < CACHE_TTL) {
+    return readingInProgress.promise;
+  }
+  const reading = { startedAt: Date.now(), promise: null };
+  reading.promise = takeReading().finally(() => {
+    if (readingInProgress === reading) readingInProgress = null;
+  });
+  readingInProgress = reading;
+  return reading.promise;
+}
+
+/**
+ * Measure the system, update the cache and the incident, and notify if needed
+ * @returns {Promise<object>} The complete system status object
+ */
+async function takeReading() {
   // Collect system metrics in parallel for efficiency
   const [cpu, mem, currentLoad, fsSize, disksIO, processes] = await Promise.all([
     si.cpu(),
