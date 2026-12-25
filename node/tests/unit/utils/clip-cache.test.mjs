@@ -209,6 +209,20 @@ describe('VIDEO_CLIP_CACHE_MAX_GB', () => {
     expect(logger.warn).not.toHaveBeenCalled();
   });
 
+  it('is read from the environment by the sweep itself', async () => {
+    const before = process.env.VIDEO_CLIP_CACHE_MAX_GB;
+    process.env.VIDEO_CLIP_CACHE_MAX_GB = String(1000 / GB);
+    try {
+      await clip('older-h264-high.mp4', { made: 2 * DAY, size: 600 });
+      await clip('newer-h264-high.mp4', { made: DAY, size: 600 });
+      expect(await sweepClipCache(dir, { now: NOW })).toMatchObject({ overLimit: 1, keptBytes: 600 });
+    } finally {
+      if (before === undefined) delete process.env.VIDEO_CLIP_CACHE_MAX_GB;
+      else process.env.VIDEO_CLIP_CACHE_MAX_GB = before;
+    }
+    expect(await left()).toEqual(['newer-h264-high.mp4']);
+  });
+
   it('keeps the default for a value that is not one, and says so once', () => {
     for (const raw of ['0', '-1', 'lots', 'Infinity']) {
       expect(clipCacheMaxBytes(raw)).toBe(10 * GB);
