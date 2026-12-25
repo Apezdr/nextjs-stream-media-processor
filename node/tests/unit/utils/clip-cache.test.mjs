@@ -55,14 +55,34 @@ describe('clips nobody uses any more', () => {
     expect(await left()).toEqual(['watched-h264-high.mp4']);
   });
 
-  it('keeps an original-quality copy for a day after its last use', async () => {
-    await clip('this-evening-original.mp4', { made: 6 * DAY, used: 23 * HOUR });
-    await clip('yesterday-original.mp4', { made: 6 * DAY, used: 25 * HOUR });
+  it('keeps an original-quality copy for two days after its last use', async () => {
+    // Last night's clip, looked for a little later tonight.
+    await clip('last-night-original.mp4', { made: 6 * DAY, used: 25 * HOUR });
+    await clip('before-that-original.mp4', { made: 6 * DAY, used: 49 * HOUR });
     // From before every copy was MP4: it kept the source's container.
-    await clip('old-container-original.mkv', { made: 6 * DAY, used: 25 * HOUR });
+    await clip('old-container-original.mkv', { made: 6 * DAY, used: 49 * HOUR });
 
     expect(await sweep()).toMatchObject({ expired: 2 });
-    expect(await left()).toEqual(['this-evening-original.mp4']);
+    expect(await left()).toEqual(['last-night-original.mp4']);
+  });
+
+  it('keeps a clip that was asked for after the sweep had listed it', async () => {
+    await clip('played-now-original.mp4', { made: 6 * DAY, used: 3 * DAY });
+    await clip('unused-original.mp4', { made: 6 * DAY, used: 3 * DAY });
+    const played = path.join(dir, 'played-now-original.mp4');
+    const { stat } = fs;
+    let looks = 0;
+    const spy = jest.spyOn(fs, 'stat').mockImplementation(async (file) => {
+      if (file === played && ++looks === 2) await fs.utimes(played, new Date(NOW), new Date(NOW - 6 * DAY));
+      return stat(file);
+    });
+
+    try {
+      expect(await sweep()).toMatchObject({ expired: 1, keptBytes: 10 });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await left()).toEqual(['played-now-original.mp4']);
   });
 
   it('goes by the end of the name, not by a title that has the word in it', async () => {
@@ -79,14 +99,31 @@ describe('clips nobody uses any more', () => {
 });
 
 describe('the size limit', () => {
-  it('removes the clips used longest ago, of either kind, until the rest fits', async () => {
-    await clip('a-h264-high.mp4', { made: 20 * DAY, used: 3 * HOUR, size: 400 });
-    await clip('b-original.mp4', { made: 20 * DAY, used: 5 * HOUR, size: 400 });
-    await clip('c-h264-high.mp4', { made: 20 * DAY, used: 9 * DAY, size: 400 });
-    await clip('d-original.mp4', { made: 20 * DAY, used: 1 * HOUR, size: 400 });
+  const oneOfEach = async () => {
+    await clip('older-h264-high.mp4', { made: 20 * DAY, used: 9 * DAY, size: 400 });
+    await clip('newer-h264-high.mp4', { made: 20 * DAY, used: 3 * HOUR, size: 400 });
+    await clip('older-original.mp4', { made: 20 * DAY, used: 5 * HOUR, size: 400 });
+    await clip('newer-original.mp4', { made: 20 * DAY, used: 1 * HOUR, size: 400 });
+  };
 
-    expect(await sweep({ maxBytes: 1000 })).toEqual({ expired: 0, overLimit: 2, freedBytes: 800, keptBytes: 800 });
-    expect(await left()).toEqual(['a-h264-high.mp4', 'd-original.mp4']);
+  it('removes the copies first, the one used longest ago before the others', async () => {
+    await oneOfEach();
+    expect(await sweep({ maxBytes: 1200 })).toEqual({ expired: 0, overLimit: 1, freedBytes: 400, keptBytes: 1200 });
+    expect(await left()).toEqual(['newer-h264-high.mp4', 'newer-original.mp4', 'older-h264-high.mp4']);
+  });
+
+  it('goes on to the encoded clips when the copies are not enough', async () => {
+    await oneOfEach();
+    expect(await sweep({ maxBytes: 500 })).toEqual({ expired: 0, overLimit: 3, freedBytes: 1200, keptBytes: 400 });
+    expect(await left()).toEqual(['newer-h264-high.mp4']);
+  });
+
+  it('passes over a copy that is playing and takes an encoded clip that is not', async () => {
+    await clip('playing-original.mp4', { made: HOUR, used: MINUTE, size: 800 });
+    await clip('idle-h264-high.mp4', { made: 20 * DAY, used: DAY, size: 400 });
+
+    expect(await sweep({ maxBytes: 1000 })).toMatchObject({ overLimit: 1, keptBytes: 800 });
+    expect(await left()).toEqual(['playing-original.mp4']);
   });
 
   it('counts only what is left once the unused clips are gone', async () => {
@@ -138,7 +175,20 @@ describe('what the sweep does not touch', () => {
       spy.mockRestore();
     }
     expect(await left()).toEqual(['newer-h264-high.mp4', 'stuck-original.mp4']);
-    expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('denied'));
+  });
+
+  it('reports the clips it cannot remove in one line, without their names', async () => {
+    await clip('one-original.mp4', { made: 3 * DAY });
+    await clip('two-original.mp4', { made: 3 * DAY });
+    const spy = jest.spyOn(fs, 'unlink').mockRejectedValue(Object.assign(new Error('read-only'), { code: 'EROFS' }));
+
+    try {
+      await sweep();
+    } finally {
+      spy.mockRestore();
+    }
+    // An alert groups errors by their text: a name in it makes one per title.
+    expect(logger.error.mock.calls).toEqual([['Could not remove 2 cached clip(s): EROFS']]);
   });
 
   it('reports a cache directory it cannot read, and does not throw', async () => {
@@ -159,9 +209,10 @@ describe('VIDEO_CLIP_CACHE_MAX_GB', () => {
     expect(logger.warn).not.toHaveBeenCalled();
   });
 
-  it('keeps the default for a value that is not one, and says so', () => {
+  it('keeps the default for a value that is not one, and says so once', () => {
     for (const raw of ['0', '-1', 'lots', 'Infinity']) {
       expect(clipCacheMaxBytes(raw)).toBe(10 * GB);
+      expect(clipCacheMaxBytes(raw)).toBe(10 * GB); // the next sweep
     }
     expect(logger.warn).toHaveBeenCalledTimes(4);
   });

@@ -1,7 +1,8 @@
 /**
  * How long a video clip stays in the cache: until it has not been used for a
- * while, or until the cache is over its size and the clip is the one used
- * longest ago.
+ * while, or until the cache is over its size and the clip is next in line. The
+ * original-quality copies go first then, because they are large and quick to
+ * make again, and within each kind the one used longest ago.
  *
  * A clip's last use is its access time. sendFileWithRanges stamps that on every
  * clip it serves (touchAccessTime), because most filesystems are mounted
@@ -24,9 +25,10 @@ export const ENCODED_CLIP_MAX_IDLE_MS = 30 * 24 * HOUR_MS;
 
 /**
  * An original-quality copy is quick to make again but can be over a hundred
- * megabytes. A day covers a clip that comes round every evening.
+ * megabytes. Two days cover a clip that comes round every evening, if not at
+ * the same hour.
  */
-export const ORIGINAL_CLIP_MAX_IDLE_MS = 24 * HOUR_MS;
+export const ORIGINAL_CLIP_MAX_IDLE_MS = 48 * HOUR_MS;
 
 /**
  * The size limit leaves a clip this recently used alone, whatever the size of
@@ -42,6 +44,9 @@ export const ORIGINAL_CLIP_SUFFIX = '-original';
 
 const isOriginalClip = (name) => parse(name).name.endsWith(ORIGINAL_CLIP_SUFFIX);
 
+// The sweep asks for the limit every ten minutes; a bad value is worth one warning.
+let warnedLimitValue = null;
+
 /**
  * The most the clip cache may hold, in bytes. VIDEO_CLIP_CACHE_MAX_GB sets it.
  * @param {string|undefined} [raw]
@@ -51,10 +56,36 @@ export function clipCacheMaxBytes(raw = process.env.VIDEO_CLIP_CACHE_MAX_GB) {
   if (raw === undefined || raw.trim() === '') return DEFAULT_CLIP_CACHE_MAX_GB * GB;
   const gigabytes = Number(raw);
   if (Number.isFinite(gigabytes) && gigabytes > 0) return gigabytes * GB;
-  logger.warn(
-    `Ignoring VIDEO_CLIP_CACHE_MAX_GB="${raw}": it must be a number above 0. Using ${DEFAULT_CLIP_CACHE_MAX_GB}.`
-  );
+  if (warnedLimitValue !== raw) {
+    warnedLimitValue = raw;
+    logger.warn(
+      `Ignoring VIDEO_CLIP_CACHE_MAX_GB="${raw}": it must be a number above 0. Using ${DEFAULT_CLIP_CACHE_MAX_GB}.`
+    );
+  }
   return DEFAULT_CLIP_CACHE_MAX_GB * GB;
+}
+
+// The later of the two: a clip that has only just been made has been wanted,
+// whatever access time it was given.
+const lastUse = (stats) => Math.max(stats.atimeMs, stats.mtimeMs);
+
+/**
+ * The files one sweep could not deal with, reported together: a cache on a disk
+ * that has become read-only is one problem, not one per clip.
+ */
+function createFailureReport(action) {
+  const codes = new Set();
+  let count = 0;
+  return {
+    add(name, error) {
+      count += 1;
+      codes.add(error.code ?? error.message);
+      logger.debug(`Could not ${action} cached clip ${name}: ${error.message}`);
+    },
+    log() {
+      if (count > 0) logger.error(`Could not ${action} ${count} cached clip(s): ${[...codes].sort().join(', ')}`);
+    },
+  };
 }
 
 /**
@@ -65,31 +96,34 @@ export function clipCacheMaxBytes(raw = process.env.VIDEO_CLIP_CACHE_MAX_GB) {
  */
 async function listClips(directory) {
   const clips = [];
+  const failures = createFailureReport('look at');
   for (const name of await fs.readdir(directory)) {
     if (name.endsWith(CLIP_TEMP_SUFFIX)) continue;
     const path = join(directory, name);
     try {
       const stats = await fs.stat(path);
       if (!stats.isFile()) continue;
+      const isCopy = isOriginalClip(name);
       clips.push({
         name,
         path,
         size: stats.size,
-        // The later of the two: a clip that has only just been made has been
-        // wanted, whatever access time it was given.
-        lastUsed: Math.max(stats.atimeMs, stats.mtimeMs),
-        maxIdle: isOriginalClip(name) ? ORIGINAL_CLIP_MAX_IDLE_MS : ENCODED_CLIP_MAX_IDLE_MS,
+        lastUsed: lastUse(stats),
+        isCopy,
+        maxIdle: isCopy ? ORIGINAL_CLIP_MAX_IDLE_MS : ENCODED_CLIP_MAX_IDLE_MS,
       });
     } catch (error) {
-      if (error.code !== 'ENOENT') logger.error(`Could not look at cached clip ${name}: ${error.message}`);
+      if (error.code !== 'ENOENT') failures.add(name, error);
     }
   }
+  failures.log();
   return clips;
 }
 
 /**
- * Remove the clips nobody has used for long enough, then, if what is left is
- * over the size limit, the ones used longest ago until it is not.
+ * Remove the clips nobody has used for long enough. Then, if what is left is
+ * over the size limit, remove more until it is not: copies before encoded clips,
+ * and the ones used longest ago first.
  *
  * @param {string} directory
  * @param {Object} [options]
@@ -108,13 +142,22 @@ export async function sweepClipCache(directory, { maxBytes = clipCacheMaxBytes()
     return summary;
   }
 
+  const failures = createFailureReport('remove');
+
   /** @returns {Promise<boolean>} whether the clip's space is free again */
   const remove = async (clip) => {
     try {
+      // Looked at again, because listing a large cache takes a moment and a
+      // clip may have been asked for since its turn in the list.
+      const lastUsed = lastUse(await fs.stat(clip.path));
+      if (lastUsed > clip.lastUsed) {
+        clip.lastUsed = lastUsed;
+        return false;
+      }
       await fs.unlink(clip.path);
     } catch (error) {
       if (error.code !== 'ENOENT') {
-        logger.error(`Could not remove cached clip ${clip.name}: ${error.message}`);
+        failures.add(clip.name, error);
         return false;
       }
     }
@@ -133,11 +176,10 @@ export async function sweepClipCache(directory, { maxBytes = clipCacheMaxBytes()
   }
 
   if (summary.keptBytes > maxBytes) {
-    kept.sort((a, b) => a.lastUsed - b.lastUsed);
+    kept.sort((a, b) => Number(b.isCopy) - Number(a.isCopy) || a.lastUsed - b.lastUsed);
     for (const clip of kept) {
       if (summary.keptBytes <= maxBytes) break;
-      // Sorted, so every clip after this one is in use as well.
-      if (now - clip.lastUsed < CLIP_IN_USE_MS) break;
+      if (now - clip.lastUsed < CLIP_IN_USE_MS) continue;
       if (await remove(clip)) {
         summary.overLimit += 1;
         summary.keptBytes -= clip.size;
@@ -145,6 +187,7 @@ export async function sweepClipCache(directory, { maxBytes = clipCacheMaxBytes()
     }
   }
 
+  failures.log();
   if (summary.expired > 0 || summary.overLimit > 0) {
     logger.info(
       `Clip cache: removed ${summary.expired} unused clip(s) and ${summary.overLimit} over the size limit, ` +
