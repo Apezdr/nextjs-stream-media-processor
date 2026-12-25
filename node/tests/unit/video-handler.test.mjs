@@ -66,7 +66,7 @@ const copyOriginalClip = jest.fn();
 const clipEncoderAvailable = jest.fn();
 // The quality levels are the real ones: they are pure, and the handler's
 // validation and cache names are about them.
-const { resolveClipQuality, CLIP_QUALITY_VALUES } = await import('../../ffmpeg/clipEncode.mjs');
+const { resolveClipQuality, CLIP_QUALITY_VALUES, CLIP_TEMP_SUFFIX } = await import('../../ffmpeg/clipEncode.mjs');
 jest.unstable_mockModule('../../ffmpeg/clipEncode.mjs', () => ({
   probeClipSource,
   canCopyOriginal,
@@ -76,6 +76,7 @@ jest.unstable_mockModule('../../ffmpeg/clipEncode.mjs', () => ({
   ClipNotCopyableError,
   resolveClipQuality,
   CLIP_QUALITY_VALUES,
+  CLIP_TEMP_SUFFIX,
 }));
 
 const { handleVideoClipRequest } = await import('../../videoHandler.mjs');
@@ -526,6 +527,32 @@ describe('the AV1 clip (?codec=av1)', () => {
   });
 });
 
+describe('the last use of a cached clip, which the cache evicts by', () => {
+  const LONG_AGO = new Date(Date.UTC(2020, 0, 1));
+
+  it.each([
+    ['an encoded clip', 'start=3200&end=3250', 'GET'],
+    ['an original-quality copy', 'start=3200&end=3250&useOriginalVideo=true', 'GET'],
+    ['a clip that is only asked after', 'start=3200&end=3250', 'HEAD'],
+  ])('is recorded for %s, and nothing else about the file changes', async (_name, query, method) => {
+    const first = await fetch(clipUrl(query));
+    await body(first);
+    const [name] = await cached();
+    const file = path.join(cacheDir, name);
+    await fs.utimes(file, LONG_AGO, LONG_AGO);
+
+    const before = Date.now();
+    const again = await fetch(clipUrl(query), { method });
+    expect(again.status).toBe(200);
+    await body(again);
+
+    const { atimeMs, mtimeMs } = await fs.stat(file);
+    // Some filesystems keep whole seconds.
+    expect(atimeMs).toBeGreaterThanOrEqual(before - 2000);
+    expect(mtimeMs).toBe(LONG_AGO.getTime());
+  });
+});
+
 describe('the original-quality clip (?useOriginalVideo=true)', () => {
   const originalUrl = (query = 'start=3200&end=3250') => clipUrl(`${query}&useOriginalVideo=true`);
 
@@ -534,7 +561,7 @@ describe('the original-quality clip (?useOriginalVideo=true)', () => {
     expect(first.status).toBe(200);
     expect(first.headers.get('content-type')).toBe('video/mp4');
     expect((await body(first)).equals(ORIGINAL)).toBe(true);
-    // The name clearOriginalSegmentsCache (utils.mjs) evicts by.
+    // The suffix utils/clipCache.mjs knows a copy by.
     expect(await cached()).toEqual([`A Film-key_${uuid}-start_3200-end_3250-v3-original.mp4`]);
 
     // A request with no Range header, which is what the TV app's are in the
@@ -759,7 +786,7 @@ describe('the audio track (PREFERRED_AUDIO_LANGUAGE)', () => {
     expect(response.status).toBe(200);
 
     expect(copyOriginalClip).toHaveBeenCalledWith(expect.objectContaining({ audioTrack: 2 }));
-    // Still ends in the suffix clearOriginalSegmentsCache (utils.mjs) evicts by.
+    // Still ends in the suffix utils/clipCache.mjs knows a copy by.
     expect(await cached()).toEqual([`A Film-key_${uuid}-start_3200-end_3250-v3-a2-original.mp4`]);
   });
 

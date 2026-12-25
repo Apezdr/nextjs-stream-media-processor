@@ -33,6 +33,7 @@ import {
   CLIP_ENCODER_VALUES,
 } from './utils/clipCodec.mjs';
 import { createClipJobRunner } from './utils/clipJobs.mjs';
+import { ORIGINAL_CLIP_SUFFIX } from './utils/clipCache.mjs';
 import { sendFileWithRanges } from './utils/rangeFile.mjs';
 import {
   tracksFromScanMetadata,
@@ -324,6 +325,14 @@ async function waitForClip(res, jobs, cacheKey, produce) {
   return !clientGone;
 }
 
+/** Send a cached clip, and record the use: the cache evicts by it (utils/clipCache.mjs). */
+const sendClip = (req, res, cachedPath) =>
+  sendFileWithRanges(req, res, cachedPath, {
+    contentType: CLIP_CONTENT_TYPE,
+    cacheControl: CLIP_CACHE_CONTROL,
+    touchAccessTime: true,
+  });
+
 /** Answer 400 if the clip runs past the end of the source. */
 function rejectIfPastEnd(res, clip, source) {
   if (source.duration !== null && clip.end > source.duration) {
@@ -346,9 +355,8 @@ async function serveOriginalClip(req, res, clip) {
     return true;
   }
 
-  // The `-original` suffix is what clearOriginalSegmentsCache (utils.mjs)
-  // matches to give these files their short life. Change one, change the other.
-  const cacheKey = `${clip.keyBase}-original`;
+  // The suffix is what gives these large files their shorter life (utils/clipCache.mjs).
+  const cacheKey = `${clip.keyBase}${ORIGINAL_CLIP_SUFFIX}`;
   const cachedPath = getCachedClipPath(cacheKey, '.mp4');
 
   if (!(await fileExists(cachedPath))) {
@@ -395,12 +403,7 @@ async function serveOriginalClip(req, res, clip) {
     }
   }
 
-  // These files are evicted eight minutes after their last use, so say when that was.
-  await sendFileWithRanges(req, res, cachedPath, {
-    contentType: CLIP_CONTENT_TYPE,
-    cacheControl: CLIP_CACHE_CONTROL,
-    touchAccessTime: true,
-  });
+  await sendClip(req, res, cachedPath);
   return true;
 }
 
@@ -410,16 +413,10 @@ async function serveOriginalClip(req, res, clip) {
  * planEncoders for which of them a request takes and makes.
  */
 async function serveTranscodedClip(req, res, clip) {
-  const send = (cachedPath) =>
-    sendFileWithRanges(req, res, cachedPath, {
-      contentType: CLIP_CONTENT_TYPE,
-      cacheControl: CLIP_CACHE_CONTROL,
-    });
-
   // Anything already made that this request can have, before making anything.
   for (const encoder of clip.encoders.accept) {
     const cachedPath = clipCachePath(clip, encoder);
-    if (await fileExists(cachedPath)) return send(cachedPath);
+    if (await fileExists(cachedPath)) return sendClip(req, res, cachedPath);
   }
 
   const source = await describeSource(clip);
@@ -459,7 +456,7 @@ async function serveTranscodedClip(req, res, clip) {
       }
     }
 
-    return send(cachedPath);
+    return sendClip(req, res, cachedPath);
   }
 }
 
