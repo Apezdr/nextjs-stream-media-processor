@@ -389,7 +389,13 @@ describe('canCopyOriginal', () => {
     expect(canCopyOriginal(source('h264', 'yuv420p'))).toBe(true);
     expect(canCopyOriginal(source('hevc', 'yuv420p'))).toBe(true);
     expect(canCopyOriginal(source('hevc', 'yuv420p10le'))).toBe(true);
-    expect(canCopyOriginal(HDR10)).toBe(true);
+  });
+
+  it('transcodes HDR, which would switch the TV into HDR in the middle of an SDR page', () => {
+    expect(canCopyOriginal(HDR10)).toBe(false);
+    expect(canCopyOriginal(HLG)).toBe(false);
+    // The same format in SDR is still copied: it is the transfer that decides.
+    expect(canCopyOriginal({ ...HDR10, transfer: 'sdr' })).toBe(true);
   });
 
   it('transcodes everything else', () => {

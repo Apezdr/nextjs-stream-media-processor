@@ -85,7 +85,7 @@ const AV1_SOFTWARE = Buffer.from('av1 clip from svt '.repeat(200));
 const AV1_GPU = Buffer.from('av1 clip from the gpu '.repeat(200));
 const ORIGINAL = Buffer.from('original clip '.repeat(200));
 const CLIP_BYTES = { libx264: TRANSCODED, libsvtav1: AV1_SOFTWARE, av1_qsv: AV1_GPU };
-const SOURCE = { codec: 'hevc', pixFmt: 'yuv420p10le', dovi: false, duration: 5400, startTime: 0 };
+const SOURCE = { codec: 'hevc', pixFmt: 'yuv420p10le', transfer: 'sdr', dovi: false, duration: 5400, startTime: 0 };
 
 let server;
 let origin;

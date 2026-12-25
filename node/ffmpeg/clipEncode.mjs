@@ -14,7 +14,7 @@
 //              about half the size for a browser that can play it; see
 //              CLIP_ENCODERS.
 //
-//   original   The source's own video stream, copied (H.264 / HEVC only), with
+//   original   The source's own video stream, copied (SDR H.264 / HEVC only), with
 //              the audio re-encoded to AAC stereo. A copy can only begin on a
 //              keyframe, so it begins on the last one at or before the requested
 //              time. The TV app asks for this one (?useOriginalVideo=true).
@@ -534,14 +534,18 @@ export function buildTranscodeArgs({
 
 /**
  * Whether the original path may copy this source's video stream. Anything else
- * (AV1, VP9, 10-bit H.264, 4:2:2, Dolby Vision that needs its RPU) gets the
+ * (HDR, AV1, VP9, 10-bit H.264, 4:2:2, Dolby Vision that needs its RPU) gets the
  * transcode, which every device plays.
+ *
+ * HDR is a matter of where a clip is shown: in a banner, on an SDR page. A TV
+ * that is handed HDR video there switches its whole output to HDR, going black
+ * for a moment, and does it again to switch back when the clip ends.
  *
  * @param {ClipSource} source
  * @returns {boolean}
  */
 export function canCopyOriginal(source) {
-  return !source.dovi && COPYABLE_PIXEL_FORMATS[source.codec]?.has(source.pixFmt) === true;
+  return source.transfer === 'sdr' && !source.dovi && COPYABLE_PIXEL_FORMATS[source.codec]?.has(source.pixFmt) === true;
 }
 
 /**

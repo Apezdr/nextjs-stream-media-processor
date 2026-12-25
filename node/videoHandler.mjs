@@ -60,7 +60,8 @@ const logger = createCategoryLogger('videoHandler');
 //      VP9/WebM on Arc); original-quality clips are always MP4 (was the
 //      source's container).
 //   3: HEVC original-quality clips always carry their parameter sets in the
-//      header and at every keyframe (some had an empty header and never opened).
+//      header and at every keyframe (some had an empty header and never opened),
+//      and an HDR source is no longer copied.
 const VIDEO_CLIP_VERSION = 3;
 
 let warnedAboutAudioLanguage = false;
@@ -359,7 +360,8 @@ async function serveOriginalClip(req, res, clip) {
     if (!canCopyOriginal(source)) {
       logger.info(
         `Original-quality clip of ${clip.title} is not a copy candidate ` +
-        `(${source.codec} ${source.pixFmt}${source.dovi ? ', Dolby Vision RPU' : ''}); sending the transcode`
+        `(${source.codec} ${source.pixFmt}${source.transfer === 'sdr' ? '' : `, HDR ${source.transfer}`}` +
+        `${source.dovi ? ', Dolby Vision RPU' : ''}); sending the transcode`
       );
       return false;
     }
