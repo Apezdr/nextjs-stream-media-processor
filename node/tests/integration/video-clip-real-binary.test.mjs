@@ -108,6 +108,64 @@ async function inspect(file) {
   };
 }
 
+/**
+ * Rewrite a Matroska file's HEVC header as one that lists no parameter sets:
+ * the 23-byte record some releases ship, whose sets are in the stream only.
+ * ffmpeg does not write such a file, so the record is cut short in place and an
+ * EBML Void element fills the space it leaves; nothing else in the file moves.
+ */
+async function stripMatroskaHevcHeader(from, to) {
+  const bytes = await fs.readFile(from);
+  const id = bytes.indexOf(Buffer.from([0x63, 0xa2])); // CodecPrivate
+  const width = Math.clz32(bytes[id + 2]) - 23; // bytes in the element's size field
+  const length = bytes.readUIntBE(id + 2, width) - 2 ** (7 * width);
+  const record = id + 2 + width;
+  expect(bytes[record]).toBe(1); // it is a decoder record, not some other two bytes that matched
+  expect(length).toBeGreaterThan(23 + 9);
+
+  const bare = Buffer.from(bytes.subarray(record, record + 23));
+  bare[22] = 0; // no arrays
+  const element = Buffer.concat([Buffer.from([0x63, 0xa2, 0x80 | bare.length]), bare]);
+  const gap = record + length - (id + element.length);
+  const filler = Buffer.alloc(gap); // Void: a one-byte ID, an eight-byte size, then nothing
+  filler[0] = 0xec;
+  filler.writeBigUInt64BE(BigInt(gap - 9), 1);
+  filler[1] = 0x01;
+  bytes.set(Buffer.concat([element, filler]), id);
+  await fs.writeFile(to, bytes);
+}
+
+/** What a decoder is handed: the kinds of parameter set in the header, and in each keyframe. */
+async function hevcParameterSets(file) {
+  const { findHevcSampleEntry, listRecordArrays } = await import('../../ffmpeg/hevcSampleEntry.mjs');
+  const bytes = await fs.readFile(file);
+  const moovAt = bytes.indexOf('moov', 0, 'latin1');
+  const moov = bytes.subarray(moovAt + 4, moovAt - 4 + bytes.readUInt32BE(moovAt - 4));
+  const entry = findHevcSampleEntry(moov);
+  const ofInterest = (types) => [...new Set(types)].filter((type) => type >= 32 && type <= 34).sort();
+
+  const { stdout } = await run('ffprobe', [
+    '-v', 'error', '-print_format', 'json', '-select_streams', 'V:0', '-show_entries', 'packet=pos,size,flags', file,
+  ], { maxBuffer: 16 * 1024 * 1024 });
+  const keyframes = JSON.parse(stdout).packets.filter((packet) => packet.flags.startsWith('K')).map((packet) => {
+    const types = [];
+    const end = Number(packet.pos) + Number(packet.size);
+    for (let at = Number(packet.pos); at < end; at += 4 + bytes.readUInt32BE(at)) {
+      types.push((bytes[at + 4] >> 1) & 0x3f);
+    }
+    return ofInterest(types);
+  });
+  return { header: ofInterest(listRecordArrays(moov, entry.record).map((array) => array.nalType)), keyframes };
+}
+
+/** Every decoded picture, as checksums. */
+async function pictures(file, args = []) {
+  const { stdout } = await run('ffmpeg', [
+    '-hide_banner', '-v', 'error', '-nostdin', ...args, '-i', file, '-map', '0:V:0', '-f', 'framemd5', '-',
+  ], { maxBuffer: 16 * 1024 * 1024 });
+  return stdout.split('\n').filter((line) => line && !line.startsWith('#')).map((line) => line.split(',').at(-1).trim());
+}
+
 describeWithTools('clips made by the real ffmpeg', () => {
   let dir;
   let out;
@@ -175,9 +233,20 @@ describeWithTools('clips made by the real ffmpeg', () => {
         '-x265-params', 'log-level=error:keyint=48:min-keyint=48',
         '-c:a', 'ac3', '-ac', '6', source('hdr10.mkv'),
       ]);
+
+      // The same, with the parameter sets repeated ahead of every keyframe, as
+      // discs and web releases have them; then with those as the only ones.
+      await ffmpeg([
+        ...picture('1920x1080', 10), ...tone(10),
+        '-vf', 'setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc',
+        '-c:v', 'libx265', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p10le',
+        '-x265-params', 'log-level=error:keyint=48:min-keyint=48:repeat-headers=1',
+        '-c:a', 'ac3', '-ac', '6', source('repeated.mkv'),
+      ]);
+      await stripMatroskaHevcHeader(source('repeated.mkv'), source('bare.mkv'));
     }
 
-    for (const name of ['h264.mp4', 'odd.mkv', 'with-cover.mp4', 'offset.mkv', 'dubbed.mkv', ...(haveHevc ? ['hdr10.mkv'] : [])]) {
+    for (const name of ['h264.mp4', 'odd.mkv', 'with-cover.mp4', 'offset.mkv', 'dubbed.mkv', ...(haveHevc ? ['hdr10.mkv', 'repeated.mkv', 'bare.mkv'] : [])]) {
       sources[name] = await clipEncode.probeClipSource(source(name));
     }
   }, 120_000);
@@ -383,6 +452,58 @@ describeWithTools('clips made by the real ffmpeg', () => {
       expect(clip.videoPackets).toBeGreaterThanOrEqual(118);
       expect(clip.videoPackets).toBeLessThanOrEqual(130);
     });
+
+    // Where a source keeps its parameter sets is the release's choice. A clip
+    // has them in both places whatever it was cut from: the header is what
+    // ExoPlayer and AVPlayer set the decoder up with, and some TV decoders only
+    // start on a keyframe that carries them too.
+    itWithHevc.each([
+      ['the header only', 'hdr10.mkv'],
+      ['the header and the stream', 'repeated.mkv'],
+      ['the stream only', 'bare.mkv'],
+    ])('gives an HEVC clip its parameter sets in the header and at every keyframe: source has them in %s', async (_, name) => {
+      const outputPath = output(`sets-${name}.mp4`);
+      await clipEncode.copyOriginalClip({
+        videoPath: source(name), start: 3, duration: 4, source: sources[name], outputPath,
+      });
+
+      const clip = await inspect(outputPath);
+      expect(clip.video.codec_tag_string).toBe('hvc1');
+      expect([clip.video.width, clip.video.height]).toEqual([1920, 1080]);
+
+      const sets = await hevcParameterSets(outputPath);
+      expect(sets.header).toEqual([32, 33, 34]);
+      expect(sets.keyframes.length).toBeGreaterThanOrEqual(3);
+      for (const keyframe of sets.keyframes) expect(keyframe).toEqual([32, 33, 34]);
+
+      // The pictures are the source's own, from the keyframe at 2 s. The last few
+      // are left out: a copy ends in the middle of a group of pictures, so they
+      // can lack one they were predicted from.
+      const [copied, original] = await Promise.all([pictures(outputPath), pictures(source(name), ['-ss', '2', '-t', '6'])]);
+      expect(copied.length).toBeGreaterThanOrEqual(118);
+      expect(copied.slice(0, 110)).toEqual(original.slice(0, 110));
+    }, 60_000);
+
+    itWithHevc('the bare-header source is the real thing: a plain copy of it as hvc1 does not open', async () => {
+      const { stdout } = await run('ffprobe', [
+        '-v', 'error', '-select_streams', 'V:0', '-show_entries', 'stream=extradata_size', '-of', 'csv=p=0', source('bare.mkv'),
+      ]);
+      expect(parseInt(stdout, 10)).toBe(23);
+
+      const plain = path.join(dir, 'plain-copy.mp4');
+      await ffmpeg(['-i', source('bare.mkv'), '-map', '0:V:0', '-c', 'copy', '-tag:v', 'hvc1', '-movflags', '+faststart', plain]);
+      await expect(run('ffprobe', ['-v', 'error', '-show_streams', plain])).rejects.toThrow(/Invalid data/);
+    });
+
+    itWithHevc('makes no clip from a source that has its parameter sets nowhere', async () => {
+      await stripMatroskaHevcHeader(source('hdr10.mkv'), source('no-sets.mkv'));
+
+      const outputPath = output('no-sets.mp4');
+      await expect(clipEncode.copyOriginalClip({
+        videoPath: source('no-sets.mkv'), start: 3, duration: 4, source: sources['hdr10.mkv'], outputPath,
+      })).rejects.toThrow();
+      expect((await fs.readdir(out)).filter((name) => name.startsWith('no-sets') || name.endsWith('.part'))).toEqual([]);
+    });
   });
 
   describe('the audio track', () => {
@@ -491,7 +612,7 @@ describeWithTools('clips made by the real ffmpeg', () => {
       expect(isMp4(bytes)).toBe(true);
       expect(first.headers.get('content-length')).toBe(String(bytes.length));
 
-      const cacheFile = path.join(library.cacheDir, 'A Film-key_real-binary-test-start_3.5-end_7.5-v2-original.mp4');
+      const cacheFile = path.join(library.cacheDir, 'A Film-key_real-binary-test-start_3.5-end_7.5-v3-original.mp4');
       const written = await fs.stat(cacheFile);
       const clip = await inspect(cacheFile);
       expect([clip.video.width, clip.video.height]).toEqual([1920, 1080]);

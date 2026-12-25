@@ -27,7 +27,7 @@ import {
 } from "./components/caption-generator/index.mjs";
 import { authenticateWebhookOrUser } from "./middleware/auth.mjs";
 import { httpRouteMiddleware } from "./middleware/telemetryMiddleware.mjs";
-import { safeJoin, PathTraversalError, fileExists, ensureCacheDirs, mainCacheDir, generalCacheDir, spritesheetCacheDir, framesCacheDir, videoClipsCacheDir, getStoredBlurhash, calculateDirectoryHash, getLastModifiedTime, clearSpritesheetCache, clearFramesCache, clearGeneralCache, clearVideoClipsCache, clearOriginalSegmentsCache, convertToAvif, generateCacheKey, deriveEpisodeTitle, shouldUseAvif } from "./utils/utils.mjs";
+import { safeJoin, PathTraversalError, fileExists, ensureCacheDirs, mainCacheDir, generalCacheDir, spritesheetCacheDir, framesCacheDir, videoClipsCacheDir, getStoredBlurhash, calculateDirectoryHash, getLastModifiedTime, clearSpritesheetCache, clearFramesCache, clearGeneralCache, convertToAvif, generateCacheKey, deriveEpisodeTitle, shouldUseAvif } from "./utils/utils.mjs";
 import { resolveMovieVideo, resolveEpisodeVideo, findEpisodeEntry } from "./utils/mediaResolution.mjs";
 import { buildMoviePayloadEntry, buildTvPayloadEntry } from "./lib/mediaPayload.mjs";
 import {
@@ -45,6 +45,7 @@ import { getAutoCaptionsConfigCached } from "./components/caption-generator/data
 import { checkAutoSync, updateLastSyncTime, initializeIndexes } from "./database.mjs";
 import { handleVideoClipRequest } from "./videoHandler.mjs";
 import { sweepClipTempFiles } from "./ffmpeg/clipEncode.mjs";
+import { sweepClipCache } from "./utils/clipCache.mjs";
 import { generateFrame, parseFrameTimestamp, FrameOutOfRangeError } from "./ffmpeg/frame.mjs";
 import { CURRENT_VERSION, getInfo } from "./infoManager.mjs";
 import { fileURLToPath } from "url";
@@ -406,18 +407,6 @@ scheduleJob("0,30 * * * *", () => {
   });
 });
 
-// Clear Video Clips Cache at 1:15 AM daily
-scheduleJob("15 1 * * *", () => {
-  enqueueTask(TaskType.CACHE_CLEANUP, 'Video Clips Cache Cleanup', async () => {
-    logger.info("Running Video Clips Cache Cleanup...");
-    await clearVideoClipsCache();
-    logger.info("Video Clips Cache Cleanup Completed.");
-    return 'Video clips cache cleanup completed successfully';
-  }).catch(error => {
-    logger.error(`Failed to enqueue video clips cache cleanup task: ${error.message}`);
-  });
-});
-
 // Clear Spritesheet Cache at 2:15 AM daily
 scheduleJob("15 2 * * *", () => {
   enqueueTask(TaskType.CACHE_CLEANUP, 'Spritesheet Cache Cleanup', async () => {
@@ -442,16 +431,13 @@ scheduleJob("15 3 * * *", () => {
   });
 });
 
-// Clear Original Segments Cache every 10 minutes (aggressive cleanup due to large file sizes)
+// Sweep the video clip cache every 10 minutes. The clips expire over days, but
+// the size limit has to keep up with a run of large original-quality copies.
 scheduleJob("*/10 * * * *", () => {
-  enqueueTask(TaskType.CACHE_CLEANUP, 'Original Segments Cache Cleanup', async () => {
-    logger.info("Running Original Segments Cache Cleanup...");
-    await clearOriginalSegmentsCache();
-    logger.info("Original Segments Cache Cleanup Completed.");
-    return 'Original segments cache cleanup completed successfully';
-  }).catch(error => {
-    logger.error(`Failed to enqueue original segments cache cleanup task: ${error.message}`);
-  });
+  enqueueTask(TaskType.CACHE_CLEANUP, 'Video Clip Cache Cleanup', () => sweepClipCache(videoClipsCacheDir))
+    .catch(error => {
+      logger.error(`Video clip cache cleanup failed: ${error.message}`);
+    });
 });
 
 //

@@ -33,6 +33,7 @@ import {
   CLIP_ENCODER_VALUES,
 } from './utils/clipCodec.mjs';
 import { createClipJobRunner } from './utils/clipJobs.mjs';
+import { ORIGINAL_CLIP_SUFFIX } from './utils/clipCache.mjs';
 import { sendFileWithRanges } from './utils/rangeFile.mjs';
 import {
   tracksFromScanMetadata,
@@ -55,11 +56,18 @@ const logger = createCategoryLogger('videoHandler');
 // Part of every cache filename. Bump it whenever the bytes of a clip would come
 // out different (codec, container, filters), so no file made under the old
 // rules is served under the new ones. Files of an older version are never
-// looked up again and age out with the rest of the cache.
+// looked up again and age out with the rest of the cache. The two kinds of clip
+// count separately, so a change to one does not throw away the other.
+//
 //   2: H.264/AAC MP4 for every encoded clip (was the hardware encoder's choice,
-//      VP9/WebM on Arc); original-quality clips are always MP4 (was the
-//      source's container).
+//      VP9/WebM on Arc).
 const VIDEO_CLIP_VERSION = 2;
+
+//   2: always MP4 (was the source's container).
+//   3: HEVC always carries its parameter sets in the header and at every
+//      keyframe (some had an empty header and never opened), and an HDR source
+//      is no longer copied.
+const ORIGINAL_CLIP_VERSION = 3;
 
 let warnedAboutAudioLanguage = false;
 
@@ -174,19 +182,24 @@ function rememberFailure(cacheKey) {
   }
 }
 
+/** The start of a clip's cache name, for the kind of clip that has this version. */
+const clipKey = (clip, version) => `${clip.keyBase}-v${version}${clip.audioKey}`;
+
 // How each encoder's clips are named in the cache: the codec, then the quality
 // level, then (for AV1, which has two) which encoder made it. The two AV1
 // encoders are tuned to the same levels but do not write the same bytes, so a
 // clip is cached as what it is.
-const clipCachePath = (clip, encoder) =>
-  getCachedClipPath(
+const clipCachePath = (clip, encoder) => {
+  const key = clipKey(clip, VIDEO_CLIP_VERSION);
+  return getCachedClipPath(
     {
-      libx264: `${clip.keyBase}-h264-${clip.quality}`,
-      libsvtav1: `${clip.keyBase}-av1-${clip.quality}-svt`,
-      av1_qsv: `${clip.keyBase}-av1-${clip.quality}-qsv`,
+      libx264: `${key}-h264-${clip.quality}`,
+      libsvtav1: `${key}-av1-${clip.quality}-svt`,
+      av1_qsv: `${key}-av1-${clip.quality}-qsv`,
     }[encoder],
     '.mp4'
   );
+};
 
 const AV1_ENCODERS = Object.freeze(['av1_qsv', 'libsvtav1']);
 
@@ -321,6 +334,14 @@ async function waitForClip(res, jobs, cacheKey, produce) {
   return !clientGone;
 }
 
+/** Send a cached clip, and record the use: the cache evicts by it (utils/clipCache.mjs). */
+const sendClip = (req, res, cachedPath) =>
+  sendFileWithRanges(req, res, cachedPath, {
+    contentType: CLIP_CONTENT_TYPE,
+    cacheControl: CLIP_CACHE_CONTROL,
+    touchAccessTime: true,
+  });
+
 /** Answer 400 if the clip runs past the end of the source. */
 function rejectIfPastEnd(res, clip, source) {
   if (source.duration !== null && clip.end > source.duration) {
@@ -343,9 +364,8 @@ async function serveOriginalClip(req, res, clip) {
     return true;
   }
 
-  // The `-original` suffix is what clearOriginalSegmentsCache (utils.mjs)
-  // matches to give these files their short life. Change one, change the other.
-  const cacheKey = `${clip.keyBase}-original`;
+  // The suffix is what gives these large files their shorter life (utils/clipCache.mjs).
+  const cacheKey = `${clipKey(clip, ORIGINAL_CLIP_VERSION)}${ORIGINAL_CLIP_SUFFIX}`;
   const cachedPath = getCachedClipPath(cacheKey, '.mp4');
 
   if (!(await fileExists(cachedPath))) {
@@ -357,7 +377,9 @@ async function serveOriginalClip(req, res, clip) {
     if (!canCopyOriginal(source)) {
       logger.info(
         `Original-quality clip of ${clip.title} is not a copy candidate ` +
-        `(${source.codec} ${source.pixFmt}${source.dovi ? ', Dolby Vision RPU' : ''}); sending the transcode`
+        `(${source.codec} ${source.pixFmt}${source.transfer === 'sdr' ? '' : `, HDR ${source.transfer}`}` +
+        `${source.wideGamut ? ', BT.2020' : ''}${source.doviHdrBase ? ', Dolby Vision over HDR' : ''}` +
+        `${source.dovi ? ', Dolby Vision RPU' : ''}); sending the transcode`
       );
       return false;
     }
@@ -391,12 +413,7 @@ async function serveOriginalClip(req, res, clip) {
     }
   }
 
-  // These files are evicted eight minutes after their last use, so say when that was.
-  await sendFileWithRanges(req, res, cachedPath, {
-    contentType: CLIP_CONTENT_TYPE,
-    cacheControl: CLIP_CACHE_CONTROL,
-    touchAccessTime: true,
-  });
+  await sendClip(req, res, cachedPath);
   return true;
 }
 
@@ -406,16 +423,10 @@ async function serveOriginalClip(req, res, clip) {
  * planEncoders for which of them a request takes and makes.
  */
 async function serveTranscodedClip(req, res, clip) {
-  const send = (cachedPath) =>
-    sendFileWithRanges(req, res, cachedPath, {
-      contentType: CLIP_CONTENT_TYPE,
-      cacheControl: CLIP_CACHE_CONTROL,
-    });
-
   // Anything already made that this request can have, before making anything.
   for (const encoder of clip.encoders.accept) {
     const cachedPath = clipCachePath(clip, encoder);
-    if (await fileExists(cachedPath)) return send(cachedPath);
+    if (await fileExists(cachedPath)) return sendClip(req, res, cachedPath);
   }
 
   const source = await describeSource(clip);
@@ -455,7 +466,7 @@ async function serveTranscodedClip(req, res, clip) {
       }
     }
 
-    return send(cachedPath);
+    return sendClip(req, res, cachedPath);
   }
 }
 
@@ -542,7 +553,8 @@ export async function handleVideoClipRequest(req, res, type, basePath) {
       quality,
       encoders,
       audioTrack,
-      keyBase: `${title}-key_${info.uuid}-start_${start}-end_${end}-v${VIDEO_CLIP_VERSION}${audioKey}`,
+      audioKey,
+      keyBase: `${title}-key_${info.uuid}-start_${start}-end_${end}`,
     };
 
     if (useOriginalVideo && (await serveOriginalClip(req, res, clip))) {

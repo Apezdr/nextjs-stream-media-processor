@@ -33,7 +33,7 @@ export const LOG_AREAS = [
     id: 'video',
     label: 'Video processing',
     categories: [
-      'ffmpeg', 'ffprobe', 'mediaInfo', 'dolby-vision', 'chapter-generator', 'clip-encode', 'sprite', 'sprite-route',
+      'ffmpeg', 'ffprobe', 'mediaInfo', 'dolby-vision', 'chapter-generator', 'clip-encode', 'clip-cache', 'sprite', 'sprite-route',
       'videoHandler', 'range-file',
     ],
   },

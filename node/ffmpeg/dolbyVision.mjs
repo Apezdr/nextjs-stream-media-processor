@@ -31,6 +31,23 @@ const HDR_TRANSFERS = new Set(['smpte2084', 'arib-std-b67']);
 /** Input options libplacebo needs: the Vulkan device it runs on. */
 export const DOVI_RESHAPE_INPUT_ARGS = Object.freeze(['-init_hw_device', 'vulkan']);
 
+const doviRecord = (stream) =>
+  stream?.side_data_list?.find(
+    (sd) => String(sd?.side_data_type ?? '').toLowerCase() === 'dovi configuration record'
+  );
+
+/**
+ * Whether a probed video stream is Dolby Vision over an HDR10 or HLG base layer,
+ * as its own record says (compat id 1 or 6, and 4). The stream's color tags may
+ * leave it out.
+ *
+ * @param {object|null|undefined} stream - ffprobe stream (needs side_data_list)
+ * @returns {boolean}
+ */
+export function doviBaseIsHdr(stream) {
+  return [1, 4, 6].includes(doviRecord(stream)?.dv_bl_signal_compatibility_id);
+}
+
 /**
  * Whether a probed video stream is Dolby Vision whose base layer is not a
  * standard signal on its own. True for `dv_bl_signal_compatibility_id` 0
@@ -42,9 +59,7 @@ export const DOVI_RESHAPE_INPUT_ARGS = Object.freeze(['-init_hw_device', 'vulkan
  * @returns {boolean}
  */
 export function doviReshapeRequired(stream) {
-  const dovi = stream?.side_data_list?.find(
-    (sd) => String(sd?.side_data_type ?? '').toLowerCase() === 'dovi configuration record'
-  );
+  const dovi = doviRecord(stream);
   if (!dovi || dovi.dv_profile == null) return false;
   const compat = dovi.dv_bl_signal_compatibility_id;
   if (compat === 0) return true;

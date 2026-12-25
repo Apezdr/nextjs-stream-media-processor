@@ -2,7 +2,8 @@
  * The pure half of ffmpeg/clipEncode.mjs: reading a probe, choosing a filter
  * chain, and the exact ffmpeg command lines. These strings are what was run
  * against production titles, so a change here is a change in what every clip
- * is made of — bump VIDEO_CLIP_VERSION in videoHandler.mjs when one is meant.
+ * is made of — bump VIDEO_CLIP_VERSION or ORIGINAL_CLIP_VERSION in
+ * videoHandler.mjs when one is meant.
  *
  * Running ffmpeg for real is tests/integration/video-clip-real-binary.test.mjs.
  */
@@ -61,6 +62,7 @@ describe('describeClipSource', () => {
       assumedPq: false,
       wideGamut: false,
       dovi: false,
+      doviHdrBase: false,
       duration: 5400,
       startTime: 0,
     });
@@ -389,7 +391,28 @@ describe('canCopyOriginal', () => {
     expect(canCopyOriginal(source('h264', 'yuv420p'))).toBe(true);
     expect(canCopyOriginal(source('hevc', 'yuv420p'))).toBe(true);
     expect(canCopyOriginal(source('hevc', 'yuv420p10le'))).toBe(true);
-    expect(canCopyOriginal(HDR10)).toBe(true);
+  });
+
+  it('transcodes HDR, which would switch the TV into HDR in the middle of an SDR page', () => {
+    expect(canCopyOriginal(HDR10)).toBe(false);
+    expect(canCopyOriginal(HLG)).toBe(false);
+  });
+
+  it('transcodes HDR that the transfer tag does not own up to', () => {
+    const hevc = (extra) =>
+      describeClipSource(probe([videoStream({ codec_name: 'hevc', pix_fmt: 'yuv420p10le', ...extra })]));
+    const dolbyVision = (compat) => ({
+      side_data_list: [{ side_data_type: 'DOVI configuration record', dv_profile: 8, dv_bl_signal_compatibility_id: compat }],
+    });
+
+    // HLG as broadcasters tag it: SDR BT.2020, with the real curve in an SEI message.
+    expect(canCopyOriginal(hevc({ color_transfer: 'bt2020-10', color_primaries: 'bt2020' }))).toBe(false);
+    // Dolby Vision over HDR10 (1, 6) and HLG (4), with no color tags at all.
+    for (const compat of [1, 4, 6]) {
+      expect(canCopyOriginal(hevc(dolbyVision(compat)))).toBe(false);
+    }
+    // Over SDR (2) it is an SDR picture.
+    expect(canCopyOriginal(hevc(dolbyVision(2)))).toBe(true);
   });
 
   it('transcodes everything else', () => {
@@ -442,7 +465,9 @@ describe('buildOriginalArgs', () => {
   const plan = { seekTo: 3199.446, length: 50.554 };
   const base = { videoPath: '/media/movies/A Film/A Film.mkv', plan, outputPath: '/cache/x.part' };
 
-  it('copies HEVC as hvc1 with AAC stereo, from the keyframe, into faststart MP4', () => {
+  // The hev1 label is not the final one: relabelAsHvc1 finishes the clip. Asked
+  // for hvc1, ffmpeg would take the parameter sets out of the stream.
+  it('copies HEVC with AAC stereo, from the keyframe, into faststart MP4', () => {
     expect(buildOriginalArgs({ ...base, source: HDR10 })).toEqual([
       '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
       '-seek_timestamp', '1',
@@ -451,7 +476,7 @@ describe('buildOriginalArgs', () => {
       '-t', '50.554',
       '-i', '/media/movies/A Film/A Film.mkv',
       '-map', '0:V:0', '-map', '0:a:0?', '-sn', '-dn', '-map_chapters', '-1', '-map_metadata', '-1',
-      '-c:v', 'copy', '-tag:v', 'hvc1',
+      '-c:v', 'copy', '-bsf:v', 'hevc_mp4toannexb', '-tag:v', 'hev1',
       '-c:a', 'aac', '-b:a', '192k', '-ac', '2', '-ar', '48000',
       '-avoid_negative_ts', 'make_zero',
       '-max_muxing_queue_size', '9999', '-movflags', '+faststart', '-f', 'mp4',
@@ -459,9 +484,10 @@ describe('buildOriginalArgs', () => {
     ]);
   });
 
-  it('leaves the tag alone for H.264', () => {
+  it('leaves the tag and the stream alone for H.264', () => {
     const args = buildOriginalArgs({ ...base, source: SDR });
     expect(args).not.toContain('-tag:v');
+    expect(args).not.toContain('-bsf:v');
     expect(args.slice(args.indexOf('-c:v'), args.indexOf('-c:v') + 2)).toEqual(['-c:v', 'copy']);
   });
 

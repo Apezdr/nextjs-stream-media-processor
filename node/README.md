@@ -98,7 +98,7 @@ Ensure that your media files are organized accordingly within the Docker contain
 
 ## Cache Management
 
-The application periodically clears old cache files to free up disk space. Adjust the `CACHE_MAX_AGE` constant to change the maximum age for cache files. This is found inside the `app.js` file.
+The application periodically clears old cache files to free up disk space. How large the cache of video clips may grow is set with `VIDEO_CLIP_CACHE_MAX_GB`; see Video Clip Configuration in the [main README](../README.md).
 
 ## Implementation Details
 
@@ -132,7 +132,7 @@ The application periodically clears old cache files to free up disk space. Adjus
 
 AV1 is encoded in software (SVT-AV1) unless the GPU is opted in to. An Intel GPU's AV1 encoder (Quick Sync) can do the work instead, either for one request with `&encoder=gpu`, or by default with `VIDEO_CLIP_AV1_ENCODER=gpu` (`&encoder=software` then opts a request back out). Where there is no such GPU, or its encode fails, the clip is made in software: asking for the GPU never costs a clip. The GPU has no bitrate ceiling on this driver, so its clips of very grainy film run larger than the software encoder's. `encoder` applies to `codec=av1` only; with anything else it is a 400. A URL that names an encoder gets that encoder's clip; one that does not takes whichever AV1 clip is already cached, so changing the default re-encodes nothing.
 
-`&useOriginalVideo=true` asks for the source's own picture instead (at most 2 minutes): the video stream is copied into MP4 and the audio re-encoded to AAC stereo. A copy has to begin on a keyframe, so this clip starts at the last keyframe at or before `start`. Sources that cannot be copied this way (anything other than 8-bit H.264 or 8/10-bit HEVC, and Dolby Vision that needs its RPU) get the encoded clip, at the `quality` the URL asks for. A copy itself has no quality levels.
+`&useOriginalVideo=true` asks for the source's own picture instead (at most 2 minutes): the video stream is copied into MP4 and the audio re-encoded to AAC stereo. A copy has to begin on a keyframe, so this clip starts at the last keyframe at or before `start`. Sources that are not copied (HDR, which would switch a TV into HDR in the middle of an SDR page; anything other than 8-bit H.264 or 8/10-bit HEVC; and Dolby Vision that needs its RPU) get the encoded clip, at the `quality` the URL asks for. A copy itself has no quality levels.
 
 A clip carries one audio track: the file's first, or with `PREFERRED_AUDIO_LANGUAGE` set (a language code such as `en`) the one tagged with that language when the file has one. Commentary and audio-description tracks are passed over while there is an ordinary track.
 
