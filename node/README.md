@@ -111,10 +111,11 @@ The application periodically clears old cache files to free up disk space. How l
 
 `/videoClip/...?start=<s>&end=<s>` makes a bounded preview clip (at most 10 minutes) and caches it. Unless the URL says otherwise a clip is H.264 + AAC stereo in a faststart MP4, at most 1280x720, which plays on practically any device, an iPhone included; HDR and Dolby Vision sources are tone-mapped to SDR. The clip starts exactly at `start`.
 
-`&quality=` picks how much picture the clip carries. Each level is cached separately, and a value other than these three is a 400:
+`&quality=` picks how much picture the clip carries. Each level is cached separately, and a value other than these four is a 400:
 
 | `quality` | Picture | Video | Audio | A 50 s clip (dark film / clean digital / 2160p HDR) |
 |---|---|---|---|---|
+| `max` | inside 1920x1080 | CRF 18, at most 10 Mb/s | 192 kb/s | 13 and 24 MB for two 2160p HDR films |
 | `high` (default) | inside 1280x720 | CRF 23, at most 2 Mb/s | 128 kb/s | 2.1 / 7.8 / 8.9 MB |
 | `medium` | inside 1280x720 | CRF 28, at most 1.2 Mb/s | 96 kb/s | 1.3 / 4.1 / 4.7 MB |
 | `low` | inside 854x480 | CRF 30, at most 600 kb/s | 64 kb/s | 0.7 / 2.0 / 2.2 MB |
@@ -132,7 +133,7 @@ The application periodically clears old cache files to free up disk space. How l
 
 AV1 is encoded in software (SVT-AV1) unless the GPU is opted in to. An Intel GPU's AV1 encoder (Quick Sync) can do the work instead, either for one request with `&encoder=gpu`, or by default with `VIDEO_CLIP_AV1_ENCODER=gpu` (`&encoder=software` then opts a request back out). Where there is no such GPU, or its encode fails, the clip is made in software: asking for the GPU never costs a clip. The GPU has no bitrate ceiling on this driver, so its clips of very grainy film run larger than the software encoder's. `encoder` applies to `codec=av1` only; with anything else it is a 400. A URL that names an encoder gets that encoder's clip; one that does not takes whichever AV1 clip is already cached, so changing the default re-encodes nothing.
 
-`&useOriginalVideo=true` asks for the source's own picture instead (at most 2 minutes): the video stream is copied into MP4 and the audio re-encoded to AAC stereo. A copy has to begin on a keyframe, so this clip starts at the last keyframe at or before `start`. Sources that are not copied (HDR, which would switch a TV into HDR in the middle of an SDR page; anything other than 8-bit H.264 or 8/10-bit HEVC; and Dolby Vision that needs its RPU) get the encoded clip, at the `quality` the URL asks for. A copy itself has no quality levels.
+`&useOriginalVideo=true` asks for the source's own picture instead (at most 2 minutes): the video stream is copied into MP4 and the audio re-encoded to AAC stereo. A copy has to begin on a keyframe, so this clip starts at the last keyframe at or before `start`. Sources that are not copied (HDR, which would switch a TV into HDR in the middle of an SDR page; anything other than 8-bit H.264 or 8/10-bit HEVC; and Dolby Vision that needs its RPU) get the encoded clip instead, at `max` unless the URL names another `quality`. A copy itself has no quality levels.
 
 A clip carries one audio track: the file's first, or with `PREFERRED_AUDIO_LANGUAGE` set (a language code such as `en`) the one tagged with that language when the file has one. Commentary and audio-description tracks are passed over while there is an ordinary track.
 

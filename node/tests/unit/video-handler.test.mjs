@@ -66,7 +66,7 @@ const copyOriginalClip = jest.fn();
 const clipEncoderAvailable = jest.fn();
 // The quality levels are the real ones: they are pure, and the handler's
 // validation and cache names are about them.
-const { resolveClipQuality, CLIP_QUALITY_VALUES, CLIP_TEMP_SUFFIX } = await import('../../ffmpeg/clipEncode.mjs');
+const { resolveClipQuality, CLIP_QUALITY_VALUES, DEFAULT_ORIGINAL_FALLBACK_QUALITY, CLIP_TEMP_SUFFIX } = await import('../../ffmpeg/clipEncode.mjs');
 jest.unstable_mockModule('../../ffmpeg/clipEncode.mjs', () => ({
   probeClipSource,
   canCopyOriginal,
@@ -76,6 +76,7 @@ jest.unstable_mockModule('../../ffmpeg/clipEncode.mjs', () => ({
   ClipNotCopyableError,
   resolveClipQuality,
   CLIP_QUALITY_VALUES,
+  DEFAULT_ORIGINAL_FALLBACK_QUALITY,
   CLIP_TEMP_SUFFIX,
 }));
 
@@ -184,7 +185,7 @@ describe('request validation', () => {
     for (const value of ['best', '28', 'low&quality=low']) {
       const response = await fetch(clipUrl(`start=0&end=10&quality=${value}`));
       expect(response.status).toBe(400);
-      expect(await response.text()).toBe('Unsupported quality. Supported values: high, medium, low.');
+      expect(await response.text()).toBe('Unsupported quality. Supported values: max, high, medium, low.');
     }
     expect(transcodeClip).not.toHaveBeenCalled();
   });
@@ -583,6 +584,19 @@ describe('the original-quality clip (?useOriginalVideo=true)', () => {
     expect(response.status).toBe(200);
     expect((await body(response)).equals(TRANSCODED)).toBe(true);
     expect(copyOriginalClip).not.toHaveBeenCalled();
+  });
+
+  it('sends that encoded clip at the highest level, whatever a browser had made of the same scene', async () => {
+    canCopyOriginal.mockReturnValue(false);
+    await fetch(clipUrl()).then(body);
+    await fetch(originalUrl()).then(body);
+    await fetch(originalUrl('start=3200&end=3250&quality=')).then(body);
+
+    expect(transcodeClip.mock.calls.map(([params]) => params.quality)).toEqual(['high', 'max']);
+    expect((await cached()).sort()).toEqual([
+      `A Film-key_${uuid}-start_3200-end_3250-v2-h264-high.mp4`,
+      `A Film-key_${uuid}-start_3200-end_3250-v2-h264-max.mp4`,
+    ]);
   });
 
   it('uses the requested quality level for that fallback, and for nothing else', async () => {

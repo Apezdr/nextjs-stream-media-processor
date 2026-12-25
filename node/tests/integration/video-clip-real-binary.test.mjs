@@ -625,6 +625,18 @@ describeWithTools('clips made by the real ffmpeg', () => {
       expect((await fs.stat(cacheFile)).mtimeMs).toBe(written.mtimeMs);
     });
 
+    it('serves a television 1080p at the highest level, where a browser gets 720p', async () => {
+      const response = await fetch(url('start=3.5&end=7.5&quality=max'));
+      expect(response.status).toBe(200);
+      expect(isMp4(await download(response))).toBe(true);
+
+      const cacheFile = path.join(library.cacheDir, 'A Film-key_real-binary-test-start_3.5-end_7.5-v2-h264-max.mp4');
+      const { video } = await inspect(cacheFile);
+      expect([video.width, video.height, video.profile, video.pix_fmt]).toEqual([1920, 1080, 'High', 'yuv420p']);
+      // What a 1080p television's decoder takes.
+      expect(video.level).toBeLessThanOrEqual(41);
+    });
+
     it('serves a lower quality level when the URL asks for one', async () => {
       const response = await fetch(url('start=3.5&end=7.5&quality=low'));
       expect(response.status).toBe(200);
