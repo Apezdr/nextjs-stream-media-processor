@@ -59,7 +59,9 @@ const logger = createCategoryLogger('videoHandler');
 //   2: H.264/AAC MP4 for every encoded clip (was the hardware encoder's choice,
 //      VP9/WebM on Arc); original-quality clips are always MP4 (was the
 //      source's container).
-const VIDEO_CLIP_VERSION = 2;
+//   3: HEVC original-quality clips always carry their parameter sets in the
+//      header and at every keyframe (some had an empty header and never opened).
+const VIDEO_CLIP_VERSION = 3;
 
 let warnedAboutAudioLanguage = false;
 

@@ -32,6 +32,7 @@ import { randomUUID } from 'crypto';
 import { createCategoryLogger } from '../lib/logger.mjs';
 import { executeFFmpeg } from './ffmpeg.mjs';
 import { withClipGenerationSpan } from './videoTracer.mjs';
+import { relabelAsHvc1 } from './hevcSampleEntry.mjs';
 import {
   doviReshapeRequired,
   doviReshapeFilter,
@@ -581,9 +582,17 @@ export function planOriginalCopy({ start, duration, startTime, keyframeTime }) {
  * ffmpeg arguments for an original-quality clip.
  *
  * `-t` sits before `-i`: an input limit ends the copied video at the requested
- * end. HEVC is tagged `hvc1` because AVFoundation does not open `hev1`. The
- * audio is always AAC stereo: a source's best track is often DTS or TrueHD,
- * which neither AVPlayer nor most TVs decode.
+ * end. The audio is always AAC stereo: a source's best track is often DTS or
+ * TrueHD, which neither AVPlayer nor most TVs decode.
+ *
+ * HEVC goes through hevc_mp4toannexb, whatever the source's header looks like.
+ * Some files keep their parameter sets in the stream only, under a header that
+ * lists none. Copied as it is, that header becomes an EMPTY `hvcC` box, which no
+ * player opens, and ffmpeg still exits 0 (seen in production, 2026-12-24). The
+ * filter makes the muxer build the header itself, from the source's header or
+ * else from the first picture, and puts the sets ahead of any keyframe that
+ * lacks them. The clip is muxed as `hev1` and finished by relabelAsHvc1; see
+ * hevcSampleEntry.mjs for why it takes two steps.
  *
  * @param {Object} params
  * @param {string} params.videoPath
@@ -603,7 +612,7 @@ export function buildOriginalArgs({ videoPath, source, plan, audioTrack = 0, out
     '-i', videoPath,
     ...streamSelection(audioTrack),
     '-c:v', 'copy',
-    ...(source.codec === 'hevc' ? ['-tag:v', 'hvc1'] : []),
+    ...(source.codec === 'hevc' ? ['-bsf:v', 'hevc_mp4toannexb', '-tag:v', 'hev1'] : []),
     ...aacArgs('192k'),
     '-avoid_negative_ts', 'make_zero',
     ...MP4_OUTPUT_FLAGS,
@@ -640,12 +649,53 @@ export async function probeKeyframeAtOrBefore(videoPath, time) {
 const transcodeTimeoutMs = (duration) => (120 + duration * 10) * 1000;
 const copyTimeoutMs = (duration) => (60 + duration * 2) * 1000;
 
+/** How long opening a finished clip may take. It reads the index and one picture. */
+const OPEN_CHECK_TIMEOUT_MS = 15_000;
+
+/**
+ * Open a finished clip the way a player does and decode its first picture.
+ *
+ * A copy carries the source's own video, so its faults come along too, and
+ * ffmpeg's exit code does not cover them: it has written clips nothing could
+ * open and reported success. Cached, such a clip fails for every viewer until it
+ * is evicted, and is then made again just the same.
+ *
+ * @param {string} clipPath
+ * @returns {Promise<void>}
+ * @throws {Error} when the clip does not open or its first picture does not decode
+ */
+async function assertClipOpens(clipPath) {
+  let firstPicture;
+  try {
+    ({ stdout: firstPicture } = await execFileAsync(
+      'ffprobe',
+      [
+        '-v', 'error',
+        '-select_streams', 'V:0',
+        '-show_entries', 'frame=pts_time',
+        '-of', 'csv=p=0',
+        '-read_intervals', '%+#1',
+        clipPath,
+      ],
+      { timeout: OPEN_CHECK_TIMEOUT_MS }
+    ));
+  } catch (error) {
+    throw new Error(`The finished clip does not open: ${String(error.stderr || error.message).trim().slice(0, 300)}`);
+  }
+  if (!Number.isFinite(parseFloat(firstPicture))) {
+    throw new Error('The finished clip opens but its first picture does not decode');
+  }
+}
+
 /**
  * Run ffmpeg into a temp file beside the destination and move it into place
  * only if it exits cleanly with something in it. The rename is atomic, so a
  * reader sees no file or the whole file, never a growing one.
+ *
+ * `finish`, when given, gets the temp file after ffmpeg and before the rename:
+ * to complete it, or to throw and keep it out of the cache.
  */
-async function writeClipFile({ outputPath, buildArgs, timeoutMs, span, env }) {
+async function writeClipFile({ outputPath, buildArgs, timeoutMs, span, env, finish }) {
   const tempPath = join(dirname(outputPath), `${randomUUID()}${CLIP_TEMP_SUFFIX}`);
   const args = buildArgs(tempPath);
 
@@ -658,6 +708,7 @@ async function writeClipFile({ outputPath, buildArgs, timeoutMs, span, env }) {
       if (size === 0) {
         throw new Error('FFmpeg wrote an empty clip');
       }
+      await finish?.(tempPath);
       await fs.rename(tempPath, outputPath);
       logger.info(`Clip ready in ${Date.now() - startedAt} ms (${size} bytes): ${outputPath}`);
     } catch (error) {
@@ -716,6 +767,7 @@ export async function transcodeClip({
  * @param {string} params.outputPath - Final cache path
  * @returns {Promise<void>}
  * @throws {ClipNotCopyableError} when the source has no usable keyframe near `start`
+ * @throws {Error} when the copy fails, or comes out as a clip that does not open
  */
 export async function copyOriginalClip({ videoPath, start, duration, source, audioTrack = 0, outputPath }) {
   const keyframeTime = await probeKeyframeAtOrBefore(videoPath, source.startTime + start);
@@ -730,6 +782,10 @@ export async function copyOriginalClip({ videoPath, start, duration, source, aud
     outputPath,
     buildArgs: (tempPath) => buildOriginalArgs({ videoPath, source, plan, audioTrack, outputPath: tempPath }),
     timeoutMs: copyTimeoutMs(duration),
+    finish: async (tempPath) => {
+      if (source.codec === 'hevc') await relabelAsHvc1(tempPath);
+      await assertClipOpens(tempPath);
+    },
     span: { inputPath: videoPath, startTime: start, duration, codec: `copy-${source.codec}` },
   });
 }

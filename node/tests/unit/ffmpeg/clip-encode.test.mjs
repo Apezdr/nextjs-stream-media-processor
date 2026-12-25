@@ -442,7 +442,9 @@ describe('buildOriginalArgs', () => {
   const plan = { seekTo: 3199.446, length: 50.554 };
   const base = { videoPath: '/media/movies/A Film/A Film.mkv', plan, outputPath: '/cache/x.part' };
 
-  it('copies HEVC as hvc1 with AAC stereo, from the keyframe, into faststart MP4', () => {
+  // The hev1 label is not the final one: relabelAsHvc1 finishes the clip. Asked
+  // for hvc1, ffmpeg would take the parameter sets out of the stream.
+  it('copies HEVC with AAC stereo, from the keyframe, into faststart MP4', () => {
     expect(buildOriginalArgs({ ...base, source: HDR10 })).toEqual([
       '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
       '-seek_timestamp', '1',
@@ -451,7 +453,7 @@ describe('buildOriginalArgs', () => {
       '-t', '50.554',
       '-i', '/media/movies/A Film/A Film.mkv',
       '-map', '0:V:0', '-map', '0:a:0?', '-sn', '-dn', '-map_chapters', '-1', '-map_metadata', '-1',
-      '-c:v', 'copy', '-tag:v', 'hvc1',
+      '-c:v', 'copy', '-bsf:v', 'hevc_mp4toannexb', '-tag:v', 'hev1',
       '-c:a', 'aac', '-b:a', '192k', '-ac', '2', '-ar', '48000',
       '-avoid_negative_ts', 'make_zero',
       '-max_muxing_queue_size', '9999', '-movflags', '+faststart', '-f', 'mp4',
@@ -459,9 +461,10 @@ describe('buildOriginalArgs', () => {
     ]);
   });
 
-  it('leaves the tag alone for H.264', () => {
+  it('leaves the tag and the stream alone for H.264', () => {
     const args = buildOriginalArgs({ ...base, source: SDR });
     expect(args).not.toContain('-tag:v');
+    expect(args).not.toContain('-bsf:v');
     expect(args.slice(args.indexOf('-c:v'), args.indexOf('-c:v') + 2)).toEqual(['-c:v', 'copy']);
   });
 

@@ -29,9 +29,16 @@ jest.unstable_mockModule('../../../ffmpeg/dolbyVision.mjs', () => ({
   libplaceboAvailable,
 }));
 
-// The two things this module runs with execFile(file, args[, options], callback):
-// ffprobe for the keyframe, and ffmpeg for a one-frame encoder probe.
+// Finishing an HEVC clip has its own tests (hevc-sample-entry.test.mjs).
+const relabelAsHvc1 = jest.fn();
+jest.unstable_mockModule('../../../ffmpeg/hevcSampleEntry.mjs', () => ({ relabelAsHvc1 }));
+
+// The three things this module runs with execFile(file, args[, options], callback):
+// ffprobe for the keyframe, ffprobe to open a finished copy (always its very
+// first frame), and ffmpeg for a one-frame encoder probe.
 let keyframeProbeOutput = '';
+let openCheck = () => {};
+const isOpenCheck = (args) => args.includes('%+#1');
 let brokenEncoders = new Set();
 const execFile = jest.fn((file, args, optionsOrCallback, maybeCallback) => {
   const callback = typeof optionsOrCallback === 'function' ? optionsOrCallback : maybeCallback;
@@ -42,6 +49,10 @@ const execFile = jest.fn((file, args, optionsOrCallback, maybeCallback) => {
       return;
     }
     callback(null, { stdout: '', stderr: '' });
+    return;
+  }
+  if (isOpenCheck(args)) {
+    openCheck(args, callback);
     return;
   }
   callback(null, { stdout: keyframeProbeOutput, stderr: '' });
@@ -70,12 +81,14 @@ let outputPath;
 beforeEach(async () => {
   jest.clearAllMocks();
   dir = await fs.mkdtemp(path.join(os.tmpdir(), 'clip-write-'));
-  outputPath = path.join(dir, 'A Film-key_abc-start_3200-end_3250-v2-h264.mp4');
+  outputPath = path.join(dir, 'A Film-key_abc-start_3200-end_3250-v3-h264.mp4');
   executeFFmpeg.mockImplementation(async (args) => {
     await fs.writeFile(args.at(-1), 'clip bytes');
   });
   libplaceboAvailable.mockResolvedValue(true);
   keyframeProbeOutput = '3199.196000,\n';
+  relabelAsHvc1.mockResolvedValue(undefined);
+  openCheck = (args, callback) => callback(null, { stdout: '0.167000\n', stderr: '' });
 });
 
 afterEach(async () => {
@@ -244,18 +257,56 @@ describe('copyOriginalClip', () => {
     await expect(copy()).rejects.toBeInstanceOf(ClipNotCopyableError);
     expect(executeFFmpeg).not.toHaveBeenCalled();
   });
+
+  it('finishes an HEVC clip and opens it before anyone can find it', async () => {
+    const steps = [];
+    const note = async (step, clipPath) => {
+      steps.push(step);
+      expect(clipPath.endsWith(CLIP_TEMP_SUFFIX)).toBe(true);
+      expect(await fs.readdir(dir)).toEqual([path.basename(clipPath)]); // not under its own name yet
+    };
+    relabelAsHvc1.mockImplementation((clipPath) => note('relabel', clipPath));
+    openCheck = (args, callback) =>
+      note('open', args.at(-1)).then(() => callback(null, { stdout: '0.167000\n', stderr: '' }), callback);
+
+    await copy();
+    expect(steps).toEqual(['relabel', 'open']);
+    expect(await fs.readdir(dir)).toEqual([path.basename(outputPath)]);
+  });
+
+  it('opens an H.264 copy too, which needs no relabelling', async () => {
+    await copy(SDR);
+    expect(relabelAsHvc1).not.toHaveBeenCalled();
+    expect(execFile.mock.calls.filter(([, args]) => isOpenCheck(args))).toHaveLength(1);
+  });
+
+  it.each([
+    ['whose header is incomplete', () => { relabelAsHvc1.mockRejectedValue(new Error('lists no VPS')); }, /lists no VPS/],
+    ['that ffprobe cannot open', () => {
+      openCheck = (args, callback) =>
+        callback(Object.assign(new Error('Command failed'), { stderr: 'x.part: Invalid data found when processing input' }));
+    }, /does not open: .*Invalid data/],
+    ['whose first picture does not decode', () => {
+      openCheck = (args, callback) => callback(null, { stdout: '', stderr: '' });
+    }, /first picture does not decode/],
+  ])('keeps a copy %s out of the cache, though ffmpeg reported success', async (_, breakIt, message) => {
+    breakIt();
+    await expect(copy()).rejects.toThrow(message);
+    expect(executeFFmpeg).toHaveBeenCalledTimes(1);
+    expect(await fs.readdir(dir)).toEqual([]);
+  });
 });
 
 describe('sweepClipTempFiles', () => {
   it('removes temp files and nothing else', async () => {
     await fs.writeFile(path.join(dir, `dead-encode${CLIP_TEMP_SUFFIX}`), 'x');
-    await fs.writeFile(path.join(dir, 'A Film-key_abc-start_0-end_50-v2-h264.mp4'), 'x');
-    await fs.writeFile(path.join(dir, 'A Film-key_abc-start_0-end_50-v2-original.mp4'), 'x');
+    await fs.writeFile(path.join(dir, 'A Film-key_abc-start_0-end_50-v3-h264.mp4'), 'x');
+    await fs.writeFile(path.join(dir, 'A Film-key_abc-start_0-end_50-v3-original.mp4'), 'x');
 
     expect(await sweepClipTempFiles(dir)).toBe(1);
     expect((await fs.readdir(dir)).sort()).toEqual([
-      'A Film-key_abc-start_0-end_50-v2-h264.mp4',
-      'A Film-key_abc-start_0-end_50-v2-original.mp4',
+      'A Film-key_abc-start_0-end_50-v3-h264.mp4',
+      'A Film-key_abc-start_0-end_50-v3-original.mp4',
     ]);
   });
 

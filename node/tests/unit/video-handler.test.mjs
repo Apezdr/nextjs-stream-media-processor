@@ -245,7 +245,7 @@ describe('the encoded clip', () => {
       quality: 'high',
       encoder: 'libx264',
       audioTrack: 0,
-      outputPath: path.join(cacheDir, `A Film-key_${uuid}-start_3200-end_3250-v2-h264-high.mp4`),
+      outputPath: path.join(cacheDir, `A Film-key_${uuid}-start_3200-end_3250-v3-h264-high.mp4`),
     });
 
     const second = await fetch(clipUrl());
@@ -255,7 +255,7 @@ describe('the encoded clip', () => {
   });
 
   it('serves a cached clip without touching ffprobe at all', async () => {
-    await fs.writeFile(path.join(cacheDir, `A Film-key_${uuid}-start_3200-end_3250-v2-h264-high.mp4`), TRANSCODED);
+    await fs.writeFile(path.join(cacheDir, `A Film-key_${uuid}-start_3200-end_3250-v3-h264-high.mp4`), TRANSCODED);
 
     const response = await fetch(clipUrl());
     expect((await body(response)).equals(TRANSCODED)).toBe(true);
@@ -303,9 +303,9 @@ describe('the encoded clip', () => {
 
     expect(transcodeClip.mock.calls.map(([params]) => params.quality)).toEqual(['high', 'low', 'medium']);
     expect((await cached()).sort()).toEqual([
-      `A Film-key_${uuid}-start_3200-end_3250-v2-h264-high.mp4`,
-      `A Film-key_${uuid}-start_3200-end_3250-v2-h264-low.mp4`,
-      `A Film-key_${uuid}-start_3200-end_3250-v2-h264-medium.mp4`,
+      `A Film-key_${uuid}-start_3200-end_3250-v3-h264-high.mp4`,
+      `A Film-key_${uuid}-start_3200-end_3250-v3-h264-low.mp4`,
+      `A Film-key_${uuid}-start_3200-end_3250-v3-h264-medium.mp4`,
     ]);
     // One source, probed once for all three.
     expect(probeClipSource).toHaveBeenCalledTimes(1);
@@ -361,7 +361,7 @@ describe('the encoded clip', () => {
     await pause(100);
 
     expect(transcodeClip).toHaveBeenCalledTimes(1);
-    expect(await cached()).toEqual([`A Film-key_${uuid}-start_100-end_150-v2-h264-high.mp4`]);
+    expect(await cached()).toEqual([`A Film-key_${uuid}-start_100-end_150-v3-h264-high.mp4`]);
   });
 
   it('serves a TV episode clip under the show title', async () => {
@@ -370,12 +370,12 @@ describe('the encoded clip', () => {
     expect(resolveEpisodeVideo).toHaveBeenCalledWith({
       basePath: root, showName: 'A Show', season: '1', episode: '2', preferFilename: 'S01E02.mkv',
     });
-    expect(await cached()).toEqual([`A Show-key_${uuid}-start_600-end_650-v2-h264-high.mp4`]);
+    expect(await cached()).toEqual([`A Show-key_${uuid}-start_600-end_650-v3-h264-high.mp4`]);
   });
 });
 
 describe('the AV1 clip (?codec=av1)', () => {
-  const name = (suffix, range = 'start_3200-end_3250') => `A Film-key_${uuid}-${range}-v2-${suffix}.mp4`;
+  const name = (suffix, range = 'start_3200-end_3250') => `A Film-key_${uuid}-${range}-v3-${suffix}.mp4`;
 
   it('is made by the software encoder, beside the H.264 clip and not instead of it', async () => {
     const av1 = await fetch(clipUrl('start=3200&end=3250&codec=av1'));
@@ -535,7 +535,7 @@ describe('the original-quality clip (?useOriginalVideo=true)', () => {
     expect(first.headers.get('content-type')).toBe('video/mp4');
     expect((await body(first)).equals(ORIGINAL)).toBe(true);
     // The name clearOriginalSegmentsCache (utils.mjs) evicts by.
-    expect(await cached()).toEqual([`A Film-key_${uuid}-start_3200-end_3250-v2-original.mp4`]);
+    expect(await cached()).toEqual([`A Film-key_${uuid}-start_3200-end_3250-v3-original.mp4`]);
 
     // A request with no Range header, which is what the TV app's are in the
     // production logs, is served from the cache too. It used to re-run ffmpeg
@@ -563,7 +563,7 @@ describe('the original-quality clip (?useOriginalVideo=true)', () => {
     await fetch(originalUrl('start=100&end=150&quality=low')).then(body);
     await fetch(originalUrl('start=100&end=150&quality=high')).then(body);
     expect(copyOriginalClip).toHaveBeenCalledTimes(1);
-    expect(await cached()).toEqual([`A Film-key_${uuid}-start_100-end_150-v2-original.mp4`]);
+    expect(await cached()).toEqual([`A Film-key_${uuid}-start_100-end_150-v3-original.mp4`]);
 
     canCopyOriginal.mockReturnValue(false);
     const response = await fetch(originalUrl('start=200&end=250&quality=low'));
@@ -661,7 +661,7 @@ describe('the audio track (PREFERRED_AUDIO_LANGUAGE)', () => {
     await fetch(clipUrl()).then(body);
 
     expect(audioTracksUsed()).toEqual([0]);
-    expect(await cached()).toEqual([`A Film-key_${uuid}-start_3200-end_3250-v2-h264-high.mp4`]);
+    expect(await cached()).toEqual([`A Film-key_${uuid}-start_3200-end_3250-v3-h264-high.mp4`]);
   });
 
   it('carries the track in the preferred language, as its own cache file', async () => {
@@ -672,7 +672,7 @@ describe('the audio track (PREFERRED_AUDIO_LANGUAGE)', () => {
     expect(response.status).toBe(200);
 
     expect(audioTracksUsed()).toEqual([2]);
-    expect(await cached()).toEqual([`A Film-key_${uuid}-start_3200-end_3250-v2-a2-h264-high.mp4`]);
+    expect(await cached()).toEqual([`A Film-key_${uuid}-start_3200-end_3250-v3-a2-h264-high.mp4`]);
 
     // Served from that file afterwards, like any clip.
     await fetch(clipUrl()).then(body);
@@ -688,8 +688,8 @@ describe('the audio track (PREFERRED_AUDIO_LANGUAGE)', () => {
 
     expect(audioTracksUsed()).toEqual([0, 2]);
     expect((await cached()).sort()).toEqual([
-      `A Film-key_${uuid}-start_3200-end_3250-v2-a2-h264-high.mp4`,
-      `A Film-key_${uuid}-start_3200-end_3250-v2-h264-high.mp4`,
+      `A Film-key_${uuid}-start_3200-end_3250-v3-a2-h264-high.mp4`,
+      `A Film-key_${uuid}-start_3200-end_3250-v3-h264-high.mp4`,
     ]);
   });
 
@@ -760,7 +760,7 @@ describe('the audio track (PREFERRED_AUDIO_LANGUAGE)', () => {
 
     expect(copyOriginalClip).toHaveBeenCalledWith(expect.objectContaining({ audioTrack: 2 }));
     // Still ends in the suffix clearOriginalSegmentsCache (utils.mjs) evicts by.
-    expect(await cached()).toEqual([`A Film-key_${uuid}-start_3200-end_3250-v2-a2-original.mp4`]);
+    expect(await cached()).toEqual([`A Film-key_${uuid}-start_3200-end_3250-v3-a2-original.mp4`]);
   });
 
   it('gives the AV1 clip the same track', async () => {
@@ -770,7 +770,7 @@ describe('the audio track (PREFERRED_AUDIO_LANGUAGE)', () => {
     await fetch(clipUrl('start=3200&end=3250&codec=av1')).then(body);
 
     expect(transcodeClip).toHaveBeenCalledWith(expect.objectContaining({ encoder: 'libsvtav1', audioTrack: 2 }));
-    expect(await cached()).toEqual([`A Film-key_${uuid}-start_3200-end_3250-v2-a2-av1-high-svt.mp4`]);
+    expect(await cached()).toEqual([`A Film-key_${uuid}-start_3200-end_3250-v3-a2-av1-high-svt.mp4`]);
   });
 
   it('ignores a value that is not a language code, saying so once', async () => {
