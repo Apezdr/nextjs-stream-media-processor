@@ -590,7 +590,7 @@ describeWithTools('clips made by the real ffmpeg', () => {
       }
 
       // One clip in the cache, no temp file, and it is what was sent.
-      const cacheFile = 'A Film-key_real-binary-test-start_3.5-end_7.5-v3-h264-high.mp4';
+      const cacheFile = 'A Film-key_real-binary-test-start_3.5-end_7.5-v2-h264-high.mp4';
       expect(await fs.readdir(library.cacheDir)).toEqual([cacheFile]);
       const clip = await inspect(path.join(library.cacheDir, cacheFile));
       expectStrictMp4(clip);
@@ -631,11 +631,11 @@ describeWithTools('clips made by the real ffmpeg', () => {
       const bytes = await download(response);
       expect(isMp4(bytes)).toBe(true);
 
-      const cacheFile = path.join(library.cacheDir, 'A Film-key_real-binary-test-start_3.5-end_7.5-v3-h264-low.mp4');
+      const cacheFile = path.join(library.cacheDir, 'A Film-key_real-binary-test-start_3.5-end_7.5-v2-h264-low.mp4');
       const clip = await inspect(cacheFile);
       expect([clip.video.width, clip.video.height]).toEqual([854, 480]);
 
-      const high = await fs.stat(path.join(library.cacheDir, 'A Film-key_real-binary-test-start_3.5-end_7.5-v3-h264-high.mp4'));
+      const high = await fs.stat(path.join(library.cacheDir, 'A Film-key_real-binary-test-start_3.5-end_7.5-v2-h264-high.mp4'));
       expect(bytes.length).toBeLessThan(high.size);
     });
 
@@ -646,7 +646,7 @@ describeWithTools('clips made by the real ffmpeg', () => {
       const bytes = await download(av1);
       expect(isMp4(bytes)).toBe(true);
 
-      const software = path.join(library.cacheDir, 'A Film-key_real-binary-test-start_3.5-end_7.5-v3-av1-high-svt.mp4');
+      const software = path.join(library.cacheDir, 'A Film-key_real-binary-test-start_3.5-end_7.5-v2-av1-high-svt.mp4');
       expect((await inspect(software)).video.codec_name).toBe('av1');
       expect(bytes.length).toBe((await fs.stat(software)).size);
 
@@ -656,7 +656,7 @@ describeWithTools('clips made by the real ffmpeg', () => {
       expect(gpu.status).toBe(200);
       expect(isMp4(await download(gpu))).toBe(true);
       const made = (await fs.readdir(library.cacheDir)).filter((name) => name.includes('-av1-high-'));
-      expect(made).toContain('A Film-key_real-binary-test-start_3.5-end_7.5-v3-av1-high-svt.mp4');
+      expect(made).toContain('A Film-key_real-binary-test-start_3.5-end_7.5-v2-av1-high-svt.mp4');
       for (const name of made) {
         expect((await inspect(path.join(library.cacheDir, name))).video.codec_name).toBe('av1');
       }

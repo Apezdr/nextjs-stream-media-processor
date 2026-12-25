@@ -9,9 +9,8 @@
 //
 //   - ExoPlayer and ffprobe do not open a file whose `hvcC` box is empty.
 //   - AVFoundation (iPhone, Apple TV) opens `hvc1`, not `hev1`.
-//   - Some MediaTek decoders (seen on a Bravia TV, in the JIT transcoder's
-//     device tests) fail on the first picture when the sets are ONLY in the
-//     header.
+//   - Some MediaTek TV decoders (found in the JIT transcoder's device tests)
+//     fail on the first picture when the sets are ONLY in the header.
 //
 // One shape satisfies all three: `hvc1`, a full record, and the sets left in
 // the stream. The JIT transcoder publishes the same shape. ffmpeg cannot write
@@ -62,8 +61,9 @@ function descend(bytes, box, path) {
  * The first HEVC track's sample entry.
  *
  * @param {Buffer} moov - The payload of a `moov` box
- * @returns {{ type: string, typeAt: number, record: { start: number, end: number }|null }|null}
- *   null when no track is HEVC; `record` is null when the entry has no `hvcC` box
+ * @returns {{ type: string, typeAt: number, entryCount: number, record: { start: number, end: number }|null }|null}
+ *   null when no track is HEVC; `record` is null when the entry has no `hvcC`
+ *   box; `entryCount` is how many sample entries the track has
  */
 export function findHevcSampleEntry(moov) {
   for (const track of boxesIn(moov, { start: 0, end: moov.length })) {
@@ -74,7 +74,7 @@ export function findHevcSampleEntry(moov) {
     const [entry] = boxesIn(moov, { start: table.start + 8, end: table.end });
     if (entry?.type !== 'hvc1' && entry?.type !== 'hev1') continue;
     const record = descend(moov, { start: entry.start + VISUAL_SAMPLE_ENTRY_BYTES, end: entry.end }, ['hvcC']);
-    return { type: entry.type, typeAt: entry.typeAt, record };
+    return { type: entry.type, typeAt: entry.typeAt, entryCount: moov.readUInt32BE(table.start + 4), record };
   }
   return null;
 }
@@ -142,9 +142,15 @@ async function readMoov(handle) {
  * `hvc1` is the promise that it does, so a clip that cannot keep that promise
  * is refused, never relabelled.
  *
+ * So is a clip with more than one sample entry, which comes of a source whose
+ * header changes partway (parts joined without encoding them again). ffmpeg
+ * takes up the second header there and stops converting the pictures to the form
+ * MP4 stores them in, so nothing after that point can be decoded.
+ *
  * @param {string} filePath - A finished MP4 with an HEVC track
  * @returns {Promise<void>}
- * @throws {Error} when there is no HEVC track, or its header lacks a VPS, SPS or PPS
+ * @throws {Error} when there is no HEVC track, it has more than one sample
+ *   entry, or its header lacks a VPS, SPS or PPS
  */
 export async function relabelAsHvc1(filePath) {
   const handle = await fs.open(filePath, 'r+');
@@ -152,6 +158,9 @@ export async function relabelAsHvc1(filePath) {
     const { payload, offset } = await readMoov(handle);
     const entry = findHevcSampleEntry(payload);
     if (!entry) throw new Error('The clip has no HEVC track');
+    if (entry.entryCount !== 1) {
+      throw new Error(`The clip's HEVC track has ${entry.entryCount} sample entries, and only one can be served`);
+    }
 
     const arrays = entry.record ? listRecordArrays(payload, entry.record) : [];
     const missing = Object.entries(PARAMETER_SETS)

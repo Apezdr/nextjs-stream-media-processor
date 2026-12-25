@@ -30,10 +30,11 @@ const record = (...nalTypes) => Buffer.concat([
   ...nalTypes.map((type) => Buffer.concat([Buffer.from([type]), u16(1), u16(3), Buffer.from([type << 1, 1, 0xaa])])),
 ]);
 
-const track = (entry) => box('trak', box('tkhd', Buffer.alloc(84)), box('mdia', box('mdhd', Buffer.alloc(24)),
-  box('minf', box('stbl', box('stsd', Buffer.alloc(4), u32(1), entry), box('stts', Buffer.alloc(8))))));
-const video = (type, hvcC) =>
-  track(box(type, Buffer.alloc(78), ...(hvcC ? [box('hvcC', hvcC)] : []), box('pasp', Buffer.alloc(8))));
+const track = (...entries) => box('trak', box('tkhd', Buffer.alloc(84)), box('mdia', box('mdhd', Buffer.alloc(24)),
+  box('minf', box('stbl', box('stsd', Buffer.alloc(4), u32(entries.length), ...entries), box('stts', Buffer.alloc(8))))));
+const videoEntry = (type, hvcC) =>
+  box(type, Buffer.alloc(78), ...(hvcC ? [box('hvcC', hvcC)] : []), box('pasp', Buffer.alloc(8)));
+const video = (type, hvcC) => track(videoEntry(type, hvcC));
 const audio = track(box('mp4a', Buffer.alloc(28)));
 const mp4 = (...tracks) => Buffer.concat([
   box('ftyp', Buffer.from('isom')), box('moov', box('mvhd', Buffer.alloc(100)), ...tracks), box('mdat', Buffer.alloc(64, 7)),
@@ -96,6 +97,15 @@ describe('relabelAsHvc1', () => {
     await fs.writeFile(file, before);
 
     await expect(relabelAsHvc1(file)).rejects.toThrow(message);
+    expect((await fs.readFile(file)).equals(before)).toBe(true);
+  });
+
+  it('refuses a track with two sample entries, which ffmpeg writes unplayable from the second one on', async () => {
+    const whole = record(VPS, SPS, PPS);
+    const before = mp4(track(videoEntry('hev1', whole), videoEntry('hev1', whole)), audio);
+    await fs.writeFile(file, before);
+
+    await expect(relabelAsHvc1(file)).rejects.toThrow(/2 sample entries/);
     expect((await fs.readFile(file)).equals(before)).toBe(true);
   });
 

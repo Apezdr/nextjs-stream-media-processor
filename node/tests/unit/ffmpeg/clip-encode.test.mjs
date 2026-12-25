@@ -2,7 +2,8 @@
  * The pure half of ffmpeg/clipEncode.mjs: reading a probe, choosing a filter
  * chain, and the exact ffmpeg command lines. These strings are what was run
  * against production titles, so a change here is a change in what every clip
- * is made of — bump VIDEO_CLIP_VERSION in videoHandler.mjs when one is meant.
+ * is made of — bump VIDEO_CLIP_VERSION or ORIGINAL_CLIP_VERSION in
+ * videoHandler.mjs when one is meant.
  *
  * Running ffmpeg for real is tests/integration/video-clip-real-binary.test.mjs.
  */
@@ -61,6 +62,7 @@ describe('describeClipSource', () => {
       assumedPq: false,
       wideGamut: false,
       dovi: false,
+      doviHdrBase: false,
       duration: 5400,
       startTime: 0,
     });
@@ -394,8 +396,23 @@ describe('canCopyOriginal', () => {
   it('transcodes HDR, which would switch the TV into HDR in the middle of an SDR page', () => {
     expect(canCopyOriginal(HDR10)).toBe(false);
     expect(canCopyOriginal(HLG)).toBe(false);
-    // The same format in SDR is still copied: it is the transfer that decides.
-    expect(canCopyOriginal({ ...HDR10, transfer: 'sdr' })).toBe(true);
+  });
+
+  it('transcodes HDR that the transfer tag does not own up to', () => {
+    const hevc = (extra) =>
+      describeClipSource(probe([videoStream({ codec_name: 'hevc', pix_fmt: 'yuv420p10le', ...extra })]));
+    const dolbyVision = (compat) => ({
+      side_data_list: [{ side_data_type: 'DOVI configuration record', dv_profile: 8, dv_bl_signal_compatibility_id: compat }],
+    });
+
+    // HLG as broadcasters tag it: SDR BT.2020, with the real curve in an SEI message.
+    expect(canCopyOriginal(hevc({ color_transfer: 'bt2020-10', color_primaries: 'bt2020' }))).toBe(false);
+    // Dolby Vision over HDR10 (1, 6) and HLG (4), with no color tags at all.
+    for (const compat of [1, 4, 6]) {
+      expect(canCopyOriginal(hevc(dolbyVision(compat)))).toBe(false);
+    }
+    // Over SDR (2) it is an SDR picture.
+    expect(canCopyOriginal(hevc(dolbyVision(2)))).toBe(true);
   });
 
   it('transcodes everything else', () => {

@@ -56,14 +56,18 @@ const logger = createCategoryLogger('videoHandler');
 // Part of every cache filename. Bump it whenever the bytes of a clip would come
 // out different (codec, container, filters), so no file made under the old
 // rules is served under the new ones. Files of an older version are never
-// looked up again and age out with the rest of the cache.
+// looked up again and age out with the rest of the cache. The two kinds of clip
+// count separately, so a change to one does not throw away the other.
+//
 //   2: H.264/AAC MP4 for every encoded clip (was the hardware encoder's choice,
-//      VP9/WebM on Arc); original-quality clips are always MP4 (was the
-//      source's container).
-//   3: HEVC original-quality clips always carry their parameter sets in the
-//      header and at every keyframe (some had an empty header and never opened),
-//      and an HDR source is no longer copied.
-const VIDEO_CLIP_VERSION = 3;
+//      VP9/WebM on Arc).
+const VIDEO_CLIP_VERSION = 2;
+
+//   2: always MP4 (was the source's container).
+//   3: HEVC always carries its parameter sets in the header and at every
+//      keyframe (some had an empty header and never opened), and an HDR source
+//      is no longer copied.
+const ORIGINAL_CLIP_VERSION = 3;
 
 let warnedAboutAudioLanguage = false;
 
@@ -178,19 +182,24 @@ function rememberFailure(cacheKey) {
   }
 }
 
+/** The start of a clip's cache name, for the kind of clip that has this version. */
+const clipKey = (clip, version) => `${clip.keyBase}-v${version}${clip.audioKey}`;
+
 // How each encoder's clips are named in the cache: the codec, then the quality
 // level, then (for AV1, which has two) which encoder made it. The two AV1
 // encoders are tuned to the same levels but do not write the same bytes, so a
 // clip is cached as what it is.
-const clipCachePath = (clip, encoder) =>
-  getCachedClipPath(
+const clipCachePath = (clip, encoder) => {
+  const key = clipKey(clip, VIDEO_CLIP_VERSION);
+  return getCachedClipPath(
     {
-      libx264: `${clip.keyBase}-h264-${clip.quality}`,
-      libsvtav1: `${clip.keyBase}-av1-${clip.quality}-svt`,
-      av1_qsv: `${clip.keyBase}-av1-${clip.quality}-qsv`,
+      libx264: `${key}-h264-${clip.quality}`,
+      libsvtav1: `${key}-av1-${clip.quality}-svt`,
+      av1_qsv: `${key}-av1-${clip.quality}-qsv`,
     }[encoder],
     '.mp4'
   );
+};
 
 const AV1_ENCODERS = Object.freeze(['av1_qsv', 'libsvtav1']);
 
@@ -356,7 +365,7 @@ async function serveOriginalClip(req, res, clip) {
   }
 
   // The suffix is what gives these large files their shorter life (utils/clipCache.mjs).
-  const cacheKey = `${clip.keyBase}${ORIGINAL_CLIP_SUFFIX}`;
+  const cacheKey = `${clipKey(clip, ORIGINAL_CLIP_VERSION)}${ORIGINAL_CLIP_SUFFIX}`;
   const cachedPath = getCachedClipPath(cacheKey, '.mp4');
 
   if (!(await fileExists(cachedPath))) {
@@ -369,6 +378,7 @@ async function serveOriginalClip(req, res, clip) {
       logger.info(
         `Original-quality clip of ${clip.title} is not a copy candidate ` +
         `(${source.codec} ${source.pixFmt}${source.transfer === 'sdr' ? '' : `, HDR ${source.transfer}`}` +
+        `${source.wideGamut ? ', BT.2020' : ''}${source.doviHdrBase ? ', Dolby Vision over HDR' : ''}` +
         `${source.dovi ? ', Dolby Vision RPU' : ''}); sending the transcode`
       );
       return false;
@@ -543,7 +553,8 @@ export async function handleVideoClipRequest(req, res, type, basePath) {
       quality,
       encoders,
       audioTrack,
-      keyBase: `${title}-key_${info.uuid}-start_${start}-end_${end}-v${VIDEO_CLIP_VERSION}${audioKey}`,
+      audioKey,
+      keyBase: `${title}-key_${info.uuid}-start_${start}-end_${end}`,
     };
 
     if (useOriginalVideo && (await serveOriginalClip(req, res, clip))) {

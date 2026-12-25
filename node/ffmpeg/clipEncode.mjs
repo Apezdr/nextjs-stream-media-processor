@@ -34,6 +34,7 @@ import { executeFFmpeg } from './ffmpeg.mjs';
 import { withClipGenerationSpan } from './videoTracer.mjs';
 import { relabelAsHvc1 } from './hevcSampleEntry.mjs';
 import {
+  doviBaseIsHdr,
   doviReshapeRequired,
   doviReshapeFilter,
   libplaceboAvailable,
@@ -342,6 +343,7 @@ export class ClipNotCopyableError extends Error {
  * @property {boolean} assumedPq  - BT.2020 with no transfer tag, read as PQ
  * @property {boolean} wideGamut  - BT.2020 primaries with an SDR transfer
  * @property {boolean} dovi       - Dolby Vision whose RPU must be applied (Profile 5)
+ * @property {boolean} doviHdrBase - Dolby Vision over an HDR10 or HLG picture, by its own record
  * @property {number|null} duration - Container duration in seconds, when it has one
  * @property {number} startTime   - Timestamp the container starts at, in seconds.
  *   Usually 0, but not always (an audio track that leads the video makes it
@@ -386,6 +388,7 @@ export function describeClipSource(probe) {
     assumedPq,
     wideGamut: bt2020 && transfer === 'sdr',
     dovi: doviReshapeRequired(video),
+    doviHdrBase: doviBaseIsHdr(video),
     duration: Number.isFinite(duration) && duration > 0 ? duration : null,
     // ffmpeg reads a missing start time as 0 too, so the two stay in step.
     startTime: Number.isFinite(startTime) ? startTime : 0,
@@ -539,13 +542,17 @@ export function buildTranscodeArgs({
  *
  * HDR is a matter of where a clip is shown: in a banner, on an SDR page. A TV
  * that is handed HDR video there switches its whole output to HDR, going black
- * for a moment, and does it again to switch back when the clip ends.
+ * for a moment, and does it again to switch back when the clip ends. The
+ * transfer tag does not always say so. HLG may be tagged as SDR BT.2020 with the
+ * real curve in an SEI message, and a Dolby Vision stream may name its base only
+ * in its own record. BT.2020 that really is SDR is rare, and only loses the copy.
  *
  * @param {ClipSource} source
  * @returns {boolean}
  */
 export function canCopyOriginal(source) {
-  return source.transfer === 'sdr' && !source.dovi && COPYABLE_PIXEL_FORMATS[source.codec]?.has(source.pixFmt) === true;
+  const maybeHdr = source.transfer !== 'sdr' || source.wideGamut || source.doviHdrBase;
+  return !maybeHdr && !source.dovi && COPYABLE_PIXEL_FORMATS[source.codec]?.has(source.pixFmt) === true;
 }
 
 /**
