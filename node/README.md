@@ -98,7 +98,7 @@ Ensure that your media files are organized accordingly within the Docker contain
 
 ## Cache Management
 
-The application periodically clears old cache files to free up disk space. Adjust the `CACHE_MAX_AGE` constant to change the maximum age for cache files. This is found inside the `app.js` file.
+The application periodically clears old cache files to free up disk space. How large the cache of video clips may grow is set with `VIDEO_CLIP_CACHE_MAX_GB`; see Video Clip Configuration in the [main README](../README.md).
 
 ## Implementation Details
 
