@@ -6,7 +6,8 @@
  * - getUsersDb() resolves the same database Better Auth uses
  *   (MONGODB_AUTH_DB, falling back to "Users").
  * - initializeIndexes() provisions only app_config — the legacy Media/Cache
- *   collections are no longer touched on startup.
+ *   collections are no longer touched on startup — and does so on an empty
+ *   database, which is what a new install has.
  * - getClient() connects on every call, so a refused attempt during a boot
  *   that raced mongod is not the answer for the life of the process.
  */
@@ -16,6 +17,8 @@ import { describe, it, expect, jest, beforeAll, beforeEach, afterEach } from '@j
 const dbNamesRequested = [];
 let closeCalls = 0;
 const mockConnect = jest.fn();
+const mockIndexes = jest.fn();
+const mockCreateIndex = jest.fn();
 
 // lib/mongo.mjs constructs a real MongoClient at import time; substitute a
 // recording fake so no connection is attempted.
@@ -28,8 +31,8 @@ jest.unstable_mockModule('../../lib/mongo.mjs', () => ({
         databaseName: name,
         collection: (collectionName) => ({
           collectionName,
-          indexes: async () => [],
-          createIndex: async () => 'ok',
+          indexes: () => mockIndexes(),
+          createIndex: (...args) => mockCreateIndex(...args),
         }),
       };
     },
@@ -49,6 +52,10 @@ beforeAll(async () => {
 beforeEach(() => {
   mockConnect.mockReset();
   mockConnect.mockResolvedValue(undefined);
+  mockIndexes.mockReset();
+  mockIndexes.mockResolvedValue([]);
+  mockCreateIndex.mockReset();
+  mockCreateIndex.mockResolvedValue('ok');
 });
 
 afterEach(() => {
@@ -85,6 +92,32 @@ describe('startup provisioning (M-3)', () => {
     dbNamesRequested.length = 0;
     await database.initializeIndexes();
     expect([...new Set(dbNamesRequested)]).toEqual(['app_config']);
+  });
+
+  describe('when the settings collection cannot be read', () => {
+    let exit;
+    beforeEach(() => {
+      exit = jest.spyOn(process, 'exit').mockImplementation(() => undefined);
+    });
+    afterEach(() => {
+      exit.mockRestore();
+    });
+
+    it('starts on an empty database, where the collection does not exist yet', async () => {
+      mockIndexes.mockRejectedValue(
+        Object.assign(new Error('ns does not exist: app_config.settings'), { code: 26 })
+      );
+      await database.initializeIndexes();
+      expect(exit).not.toHaveBeenCalled();
+      expect(mockCreateIndex).toHaveBeenCalledWith({ name: 1 }, { name: 'settings_name_unique', unique: true });
+    });
+
+    it('still stops on any other error', async () => {
+      mockIndexes.mockRejectedValue(new Error('not authorized on app_config'));
+      await database.initializeIndexes();
+      expect(exit).toHaveBeenCalledWith(1);
+      expect(mockCreateIndex).not.toHaveBeenCalled();
+    });
   });
 });
 

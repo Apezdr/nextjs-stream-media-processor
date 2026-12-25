@@ -48,6 +48,22 @@ export async function closeMongoConnection() {
 
 
 /**
+ * A collection's indexes. One that doesn't exist yet has none: Mongo answers
+ * with an error there, and on a new install every collection is like that.
+ *
+ * @param {Collection} collection - The MongoDB collection.
+ * @returns {Promise<Object[]>}
+ */
+async function existingIndexes(collection) {
+  try {
+    return await collection.indexes();
+  } catch (error) {
+    if (error?.code === 26 || /ns does not exist/i.test(error?.message ?? '')) return [];
+    throw error;
+  }
+}
+
+/**
  * Ensures that an index exists on the specified collection.
  * If the index does not exist, it creates the index with the provided specifications and options.
  *
@@ -56,13 +72,8 @@ export async function closeMongoConnection() {
  * @param {Object} indexOptions - The options for the index (e.g., name, expireAfterSeconds).
  */
 export async function ensureIndex(collection, indexSpec, indexOptions) {
-  let indexes = [];
-  try {
-    indexes = await collection.indexes();
-  } catch (error) {
-    // A collection that doesn't exist yet has no indexes; createIndex makes it.
-    if (error?.code !== 26 && !/ns does not exist/i.test(error?.message ?? '')) throw error;
-  }
+  // On a collection that doesn't exist yet, createIndex makes it.
+  const indexes = await existingIndexes(collection);
   const indexExists = indexes.some((index) => {
     // Compare index keys
     return JSON.stringify(index.key) === JSON.stringify(indexSpec);
@@ -97,7 +108,7 @@ export async function initializeIndexes() {
     // Detect an existing non-unique index on the same key — the generic
     // ensureIndex helper would short-circuit on key match alone, leaving the
     // constraint unenforced. Drop it so we can recreate as unique.
-    const settingsIndexes = await settingsCollection.indexes();
+    const settingsIndexes = await existingIndexes(settingsCollection);
     const existingNameIdx = settingsIndexes.find(
       (i) => JSON.stringify(i.key) === JSON.stringify({ name: 1 })
     );
