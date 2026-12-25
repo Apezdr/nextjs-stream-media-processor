@@ -1,7 +1,7 @@
 // videoHandler.mjs
 //
 // GET /videoClip/movie/:movieName and /videoClip/tv/:showName/:season/:episode
-//   ?start=<s>&end=<s>[&quality=high|medium|low][&codec=h264|av1][&encoder=software|gpu]
+//   ?start=<s>&end=<s>[&quality=max|high|medium|low][&codec=h264|av1][&encoder=software|gpu]
 //   [&useOriginalVideo=true]
 //
 // A short clip of a title, made once and cached on disk as MP4. What the two
@@ -48,6 +48,7 @@ import {
   ClipNotCopyableError,
   resolveClipQuality,
   clipEncoderAvailable,
+  DEFAULT_ORIGINAL_FALLBACK_QUALITY,
   CLIP_QUALITY_VALUES,
 } from './ffmpeg/clipEncode.mjs';
 
@@ -517,7 +518,10 @@ export async function handleVideoClipRequest(req, res, type, basePath) {
     // How much picture the encoded clip carries (CLIP_QUALITIES in
     // ffmpeg/clipEncode.mjs). An original-quality clip is a copy and has no
     // levels; there it only decides the clip sent when the source cannot be copied.
-    const quality = resolveClipQuality(req.query.quality);
+    const quality = resolveClipQuality(
+      req.query.quality,
+      useOriginalVideo ? DEFAULT_ORIGINAL_FALLBACK_QUALITY : undefined
+    );
     if (!quality) {
       return res.status(400).send(`Unsupported quality. Supported values: ${CLIP_QUALITY_VALUES.join(', ')}.`);
     }

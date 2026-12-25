@@ -21,6 +21,7 @@ import {
   CLIP_QUALITIES,
   CLIP_QUALITY_VALUES,
   DEFAULT_CLIP_QUALITY,
+  DEFAULT_ORIGINAL_FALLBACK_QUALITY,
   CLIP_ENCODERS,
 } from '../../../ffmpeg/clipEncode.mjs';
 
@@ -171,12 +172,27 @@ describe('buildClipVideoFilter', () => {
 });
 
 describe('quality levels (?quality=)', () => {
-  it('offers high, medium and low, and gives high to a request that does not say', () => {
-    expect(CLIP_QUALITY_VALUES).toEqual(['high', 'medium', 'low']);
+  it('offers max, high, medium and low, and gives high to a request that does not say', () => {
+    expect(CLIP_QUALITY_VALUES).toEqual(['max', 'high', 'medium', 'low']);
     expect(DEFAULT_CLIP_QUALITY).toBe('high');
     for (const param of [undefined, '']) {
       expect(resolveClipQuality(param)).toBe('high');
     }
+  });
+
+  it('lets the caller name the level for a request that does not say, and only for that', () => {
+    expect(DEFAULT_ORIGINAL_FALLBACK_QUALITY).toBe('max');
+    for (const param of [undefined, '']) {
+      expect(resolveClipQuality(param, DEFAULT_ORIGINAL_FALLBACK_QUALITY)).toBe('max');
+    }
+    expect(resolveClipQuality('low', DEFAULT_ORIGINAL_FALLBACK_QUALITY)).toBe('low');
+    expect(resolveClipQuality('best', DEFAULT_ORIGINAL_FALLBACK_QUALITY)).toBeNull();
+  });
+
+  it('fits a 2160p HDR source inside 1080p at max, in every color pipeline', () => {
+    expect(buildClipVideoFilter(HDR10, 'libplacebo', 'max')).toContain("w='min(1920,iw)':h='min(1080,ih)'");
+    expect(buildClipVideoFilter(HDR10, 'zscale', 'max')).toContain("w='min(1920,iw)':h='min(1080,ih)'");
+    expect(buildClipVideoFilter(HDR10, 'none', 'max')).toContain("w='min(1920,iw)':h='min(1080,ih)'");
   });
 
   it('accepts a level in any case', () => {
@@ -191,10 +207,14 @@ describe('quality levels (?quality=)', () => {
     }
   });
 
-  it('gets smaller from high to low, in picture, bitrate ceiling and audio', () => {
+  it('gets smaller from max to low, in picture, bitrate ceiling and audio', () => {
     const bits = (value) => (value.endsWith('M') ? parseFloat(value) * 1000 : parseFloat(value));
-    const { high, medium, low } = CLIP_QUALITIES;
+    const { max, high, medium, low } = CLIP_QUALITIES;
 
+    expect(high.libx264.crf).toBeGreaterThan(max.libx264.crf);
+    expect(bits(high.libx264.maxrate)).toBeLessThan(bits(max.libx264.maxrate));
+    expect(bits(high.audioBitrate)).toBeLessThan(bits(max.audioBitrate));
+    expect(high.width * high.height).toBeLessThan(max.width * max.height);
     expect(medium.libx264.crf).toBeGreaterThan(high.libx264.crf);
     expect(low.libx264.crf).toBeGreaterThan(medium.libx264.crf);
     expect(bits(medium.libx264.maxrate)).toBeLessThan(bits(high.libx264.maxrate));
@@ -202,7 +222,7 @@ describe('quality levels (?quality=)', () => {
     expect(bits(low.audioBitrate)).toBeLessThan(bits(high.audioBitrate));
     expect(low.width * low.height).toBeLessThan(high.width * high.height);
     // The ceiling is a VBV limit: it needs its buffer.
-    for (const level of [high, medium, low]) {
+    for (const level of [max, high, medium, low]) {
       expect(bits(level.libx264.bufsize)).toBe(bits(level.libx264.maxrate) * 2);
       expect(level.width % 2).toBe(0);
       expect(level.height % 2).toBe(0);
@@ -210,14 +230,17 @@ describe('quality levels (?quality=)', () => {
   });
 
   it('has settings for every encoder at every level, falling the same way', () => {
-    const { high, medium, low } = CLIP_QUALITIES;
+    const { max, high, medium, low } = CLIP_QUALITIES;
     for (const encoder of Object.keys(CLIP_ENCODERS)) {
-      for (const level of [high, medium, low]) {
+      for (const level of [max, high, medium, low]) {
         expect(level[encoder]).toBeDefined();
       }
     }
 
     // A higher number is a lower quality target for all three encoders.
+    expect(high.libsvtav1.crf).toBeGreaterThan(max.libsvtav1.crf);
+    expect(high.libsvtav1.maxKbps).toBeLessThan(max.libsvtav1.maxKbps);
+    expect(high.av1_qsv.quality).toBeGreaterThan(max.av1_qsv.quality);
     expect(medium.libsvtav1.crf).toBeGreaterThan(high.libsvtav1.crf);
     expect(low.libsvtav1.crf).toBeGreaterThan(medium.libsvtav1.crf);
     expect(medium.libsvtav1.maxKbps).toBeLessThan(high.libsvtav1.maxKbps);
@@ -226,7 +249,7 @@ describe('quality levels (?quality=)', () => {
     expect(low.av1_qsv.quality).toBeGreaterThan(medium.av1_qsv.quality);
 
     // The two capped encoders share their ceilings, so a level means one size limit.
-    for (const level of [high, medium, low]) {
+    for (const level of [max, high, medium, low]) {
       const x264Ceiling = level.libx264.maxrate.endsWith('M')
         ? parseFloat(level.libx264.maxrate) * 1000
         : parseFloat(level.libx264.maxrate);

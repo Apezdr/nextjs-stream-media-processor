@@ -6,7 +6,8 @@
 // ExoPlayer on Android TV and AVPlayer on Apple TV.
 //
 //   transcode  H.264 High, 8-bit 4:2:0, AAC stereo, fitted inside 1280x720 (or
-//              854x480 at the lowest quality level; see CLIP_QUALITIES).
+//              1920x1080 at the highest quality level and 854x480 at the lowest;
+//              see CLIP_QUALITIES).
 //              ONE ffmpeg pass seeks, decodes and encodes, so the clip starts on
 //              the requested frame with audio and video together. HDR and Dolby
 //              Vision are tone-mapped to BT.709. Every browser plays this one.
@@ -122,6 +123,21 @@ export const CLIP_ENCODERS = Object.freeze({
  * The AV1 numbers were chosen so each level scores the same SSIM as libx264's
  * on those samples, to within a few tenths of a dB either way.
  *
+ * `max` is for a clip that fills a television, and is what a source that cannot
+ * be copied gets there (DEFAULT_ORIGINAL_FALLBACK_QUALITY). Measured on 6 s of
+ * two 2160p HDR10 films against the same tone-map kept at 2160p, with each clip
+ * enlarged to that size (VMAF, 4K model; video only):
+ *
+ *   high             83 / 79    0.9 / 0.5 Mb/s
+ *   max              93 / 90    3.7 / 2.0 Mb/s
+ *   2160p, crf 22    96 / 97    6.4 / 3.4 Mb/s
+ *
+ * It takes the production host as long as `high` (32.5 s against 31.8 s for 50 s
+ * of 2160p HDR10): decoding the source is the slow part. 2160p took 43.5 s, and
+ * not every television plays H.264 that large. Its libsvtav1 number is within
+ * 0.8 dB SSIM of libx264's on the same two films. Its av1_qsv number follows the
+ * step between the other levels and has not been measured.
+ *
  * `high` is the default; `low` is 480p. For scale, the hardware VP9 clips this
  * endpoint used to make came out at 509 / 331 / 517 kb/s on the same samples.
  *
@@ -129,6 +145,14 @@ export const CLIP_ENCODERS = Object.freeze({
  * under that name: bump VIDEO_CLIP_VERSION in videoHandler.mjs when you do.
  */
 export const CLIP_QUALITIES = Object.freeze({
+  max: Object.freeze({
+    width: 1920,
+    height: 1080,
+    audioBitrate: '192k',
+    libx264: Object.freeze({ crf: 18, maxrate: '10M', bufsize: '20M' }),
+    libsvtav1: Object.freeze({ crf: 16, maxKbps: 10000 }),
+    av1_qsv: Object.freeze({ quality: 21 }),
+  }),
   high: Object.freeze({
     width: 1280,
     height: 720,
@@ -158,6 +182,13 @@ export const CLIP_QUALITIES = Object.freeze({
 /** The level a request gets when it does not ask for one. */
 export const DEFAULT_CLIP_QUALITY = 'high';
 
+/**
+ * The level of the clip sent for `?useOriginalVideo=true` when the source cannot
+ * be copied and the URL names none. Whoever asks for the source's own picture is
+ * showing it large, on a television, where 720p is visibly soft.
+ */
+export const DEFAULT_ORIGINAL_FALLBACK_QUALITY = 'max';
+
 /** Every value `?quality=` accepts, for error messages and docs. */
 export const CLIP_QUALITY_VALUES = Object.freeze(Object.keys(CLIP_QUALITIES));
 
@@ -168,10 +199,11 @@ export const CLIP_QUALITY_VALUES = Object.freeze(Object.keys(CLIP_QUALITIES));
  * than quietly serve a level nobody asked for.
  *
  * @param {unknown} param - req.query.quality
+ * @param {keyof typeof CLIP_QUALITIES} [unsaid] - The level when the URL names none
  * @returns {keyof typeof CLIP_QUALITIES | null}
  */
-export function resolveClipQuality(param) {
-  if (param === undefined || param === '') return DEFAULT_CLIP_QUALITY;
+export function resolveClipQuality(param, unsaid = DEFAULT_CLIP_QUALITY) {
+  if (param === undefined || param === '') return unsaid;
   if (typeof param !== 'string') return null;
   const value = param.trim().toLowerCase();
   return Object.hasOwn(CLIP_QUALITIES, value) ? value : null;
