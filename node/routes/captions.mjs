@@ -20,6 +20,8 @@ import {
   CaptionAuditInputError,
   FeatureDisabledError,
   LanguageNotAllowedError,
+  ModelLanguageError,
+  ModelUnavailableError,
   TargetExistsError,
   NoCaptionAudioError
 } from '../components/caption-generator/index.mjs';
@@ -163,7 +165,8 @@ export function setupCaptionsRoutes() {
     try {
       const snapshot = await getHealthSnapshot();
       snapshot.queue.maxJobsPerUserPerHour = RATE_LIMIT_PER_HOUR;
-      res.set('Cache-Control', 'public, max-age=15');
+      // The settings page reads this right after a change to the settings.
+      res.set('Cache-Control', 'no-store');
       return res.json(snapshot);
     } catch (err) {
       logger.error(`Failed to build captions health snapshot: ${err.message}`);
@@ -257,10 +260,10 @@ function jobStatusResponse(res, job, expectedPath) {
 }
 
 function mapEnqueueError(res, err) {
-  if (err instanceof FeatureDisabledError) {
+  if (err instanceof FeatureDisabledError || err instanceof ModelUnavailableError) {
     return res.status(503).json({ error: err.message, code: err.code });
   }
-  if (err instanceof LanguageNotAllowedError) {
+  if (err instanceof LanguageNotAllowedError || err instanceof ModelLanguageError) {
     return res.status(400).json({ error: err.message, code: err.code });
   }
   if (err instanceof TargetExistsError) {

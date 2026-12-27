@@ -1,5 +1,6 @@
 import { createCategoryLogger } from '../../../lib/logger.mjs';
 import { getAppConfigDb } from '../../../database.mjs';
+import { modelProblem, splitLanguagesForModel } from '../domain/caption-models.mjs';
 
 const logger = createCategoryLogger('caption-config');
 
@@ -22,6 +23,11 @@ const DEFAULTS = Object.freeze({
 /**
  * Read the autoCaptions settings doc from app_config.settings.
  * Auto-creates the doc with defaults on first read.
+ *
+ * `languages` holds only what this server can write with the configured model
+ * (none, if it cannot run the model), so everything that reads it (the
+ * advertised tracks, their hashes and cache keys, the job check) agrees. What
+ * the model does not know of the admin's choice is in `unsupportedLanguages`.
  */
 export async function getAutoCaptionsConfig() {
   const db = await getAppConfigDb();
@@ -40,13 +46,19 @@ export async function getAutoCaptionsConfig() {
     doc = { value: { ...DEFAULTS } };
   }
 
-  return { ...DEFAULTS, ...(doc.value || {}) };
+  const config = { ...DEFAULTS, ...(doc.value || {}) };
+  const { languages, unsupportedLanguages } = splitLanguagesForModel(config.model, config.languages);
+  return {
+    ...config,
+    languages: modelProblem(config.model) ? [] : languages,
+    unsupportedLanguages
+  };
 }
 
 export async function isLanguageEnabled(langCode) {
   const config = await getAutoCaptionsConfig();
   if (!config.enabled) return false;
-  return Array.isArray(config.languages) && config.languages.includes(langCode);
+  return config.languages.includes(langCode);
 }
 
 // Process-scoped cache so per-item scanner calls don't hit MongoDB on every

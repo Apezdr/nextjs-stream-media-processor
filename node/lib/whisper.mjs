@@ -64,7 +64,8 @@ function resolveBinaryPath(bin) {
 }
 
 /**
- * Returns { binaryPresent, modelPresent, modelSizeBytes } for health reporting.
+ * Returns { binaryPresent, modelPresent, modelSizeBytes, modelDownloading,
+ * modelDownloadError } for health reporting.
  * For bare-name WHISPER_BIN values, walks PATH so a system-installed binary is
  * detected without requiring an absolute path in env.
  */
@@ -80,9 +81,17 @@ export async function inspect(modelName) {
     model: modelName,
     modelPath,
     modelPresent: !!modelStat,
-    modelSizeBytes: modelStat ? modelStat.size : 0
+    modelSizeBytes: modelStat ? modelStat.size : 0,
+    modelDownloading: downloads.has(modelName),
+    modelDownloadError: downloadErrors.get(modelName) ?? null
   };
 }
+
+// The downloads under way (model name -> promise), and why the last one of a
+// model failed. A caption job and the background preparation can want the same
+// model at once; both then wait for one download.
+const downloads = new Map();
+const downloadErrors = new Map();
 
 /**
  * Download a whisper.cpp model from Hugging Face if it isn't already on disk.
@@ -92,6 +101,24 @@ export async function ensureModel(modelName) {
   const modelPath = getModelPath(modelName);
   if (await fileExists(modelPath)) return modelPath;
 
+  let download = downloads.get(modelName);
+  if (!download) {
+    download = downloadModel(modelName, modelPath)
+      .then((path) => {
+        downloadErrors.delete(modelName);
+        return path;
+      })
+      .catch((err) => {
+        downloadErrors.set(modelName, err.message);
+        throw err;
+      })
+      .finally(() => downloads.delete(modelName));
+    downloads.set(modelName, download);
+  }
+  return download;
+}
+
+async function downloadModel(modelName, modelPath) {
   await fs.mkdir(dirname(modelPath), { recursive: true });
 
   const tmpPath = `${modelPath}.tmp`;
@@ -104,10 +131,14 @@ export async function ensureModel(modelName) {
     throw new Error(`Model download failed: HTTP ${response.status} for ${url}`);
   }
 
+  const file = createWriteStream(tmpPath);
   try {
-    await pipeline(response.body, createWriteStream(tmpPath));
+    await pipeline(response.body, file);
     await fs.rename(tmpPath, modelPath);
   } catch (err) {
+    // A stream that fails while its file is still being opened creates the
+    // file afterwards: removed before that, it would stay.
+    if (!file.closed) await new Promise((resolve) => file.once('close', resolve));
     await fs.unlink(tmpPath).catch(() => {});
     throw err;
   }
