@@ -6,7 +6,7 @@
 # Expected speedup: ~10-30x over CPU on a typical desktop NVIDIA card.
 #
 # This is intentionally a stub. The CUDA path requires switching the base
-# image from `node:25.2.1-alpine` to an NVIDIA-CUDA-bearing image (e.g.
+# image from the Alpine Node image to an NVIDIA-CUDA-bearing image (e.g.
 # `nvidia/cuda:12-runtime-ubuntu22.04`), which means:
 #   - apt-get instead of apk (different package names + repo setup)
 #   - Node.js installed manually via NodeSource (not preinstalled in CUDA images)
