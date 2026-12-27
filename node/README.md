@@ -54,10 +54,10 @@ This application serves as a dynamic backend service for generating and serving 
 
    Note: Ensure that port 3000 is allowed on your host machine for proper functionality.
 
-5. Start the application with PM2 for better process management:
+5. Or run it without Docker (Node 22.15 or newer, with ffmpeg on the PATH):
 
    ```bash
-   pm2 start
+   npm start
    ```
 
 ## API Endpoints

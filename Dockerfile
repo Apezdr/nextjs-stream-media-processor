@@ -1,5 +1,11 @@
+# One base image for every stage. Native modules and whisper-cli are compiled in
+# the builder and run in production, so the two must be the same Node and the
+# same Alpine release. Node 26 is the LTS line (supported to April 2029). Alpine
+# 3.24 carries ffmpeg 8.1; 3.25 moves to ffmpeg 9.
+ARG NODE_IMAGE=node:26.15.1-alpine3.24
+
 # Stage 1: Build Stage
-FROM node:25-alpine AS builder
+FROM ${NODE_IMAGE} AS builder
 
 # Whisper.cpp GPU backend selection. "none" (default) builds a CPU-only binary;
 # "vulkan" enables the Vulkan compute backend for ~3-5x speedup on Intel ARC,
@@ -32,6 +38,9 @@ RUN apk add --no-cache \
 
 # Build whisper.cpp (whisper-cli binary) for on-demand caption generation.
 # Model files are downloaded lazily at runtime, not baked into the image.
+# Pinned to a release: cloning the default branch gave every build a different,
+# unreleased whisper-cli. https://github.com/ggml-org/whisper.cpp/releases
+ARG WHISPER_CPP_VERSION=v1.9.6
 RUN set -e && \
     apk add --no-cache cmake git && \
     if [ "$WHISPER_GPU" = "vulkan" ]; then \
@@ -42,7 +51,7 @@ RUN set -e && \
         echo "[whisper.cpp] building CPU-only (WHISPER_GPU=$WHISPER_GPU)"; \
         GPU_FLAGS=""; \
     fi && \
-    git clone --depth 1 https://github.com/ggml-org/whisper.cpp.git /tmp/whisper.cpp && \
+    git clone --depth 1 --branch "$WHISPER_CPP_VERSION" https://github.com/ggml-org/whisper.cpp.git /tmp/whisper.cpp && \
     cmake -S /tmp/whisper.cpp -B /tmp/whisper.cpp/build \
         -DCMAKE_BUILD_TYPE=Release \
         -DBUILD_SHARED_LIBS=OFF \
@@ -61,7 +70,7 @@ COPY . .
 
 # Switch to the Node.js subdirectory to install dependencies
 WORKDIR /usr/src/app/node
-RUN npm install --include=optional
+RUN npm ci --include=optional
 
 # Create Python virtual environment and install Python dependencies
 WORKDIR /usr/src/app
@@ -115,26 +124,8 @@ RUN echo "" && \
     fi && \
     echo "node-tests-passed" > /tmp/tests-passed.marker
 
-# Stage: Intel VPL GPU runtime (libmfx-gen) for QSV
-# Alpine ships libvpl (the dispatcher ffmpeg links against) but does not
-# package the GPU runtime it dispatches to — without it every QSV attempt
-# dies with "Error creating a MFX session: -9" and only VAAPI works. Built
-# from source, pinned to the same release train as Alpine's
-# intel-media-driver (25.4.x). Verified to build and decode on musl.
-FROM node:25.2.1-alpine AS vpl-runtime
-ARG VPL_GPU_RT_VERSION=intel-onevpl-25.4.6
-RUN apk add --no-cache cmake make g++ pkgconf libva-dev curl && \
-    curl -fsSL "https://github.com/intel/vpl-gpu-rt/archive/refs/tags/${VPL_GPU_RT_VERSION}.tar.gz" | tar -xz -C /tmp && \
-    cd /tmp/vpl-gpu-rt-* && \
-    cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr && \
-    cmake --build build -j"$(nproc)" && \
-    cmake --install build && \
-    mkdir -p /opt/vpl && \
-    cp -a /usr/lib/libmfx-gen.so* /usr/lib/libmfx-gen /opt/vpl/ && \
-    rm -rf /tmp/vpl-gpu-rt-*
-
 # Stage 2: Production Stage
-FROM node:25.2.1-alpine
+FROM ${NODE_IMAGE}
 
 # Re-declare so the production stage can install matching runtime libraries
 # and surface the choice via env. Must be passed at build time:
@@ -181,7 +172,10 @@ COPY --from=testing /tmp/tests-passed.marker /tmp/tests-passed.marker
 # Ensure the virtual environment's bin is in the PATH
 ENV PATH="/opt/venv/bin:$PATH"
 
-# Install runtime dependencies from the stable repositories
+# Install runtime dependencies from the stable repositories.
+# onevpl-intel-gpu is the Intel VPL GPU runtime (libmfx-gen) that the libvpl
+# dispatcher in ffmpeg loads: without it every QSV attempt dies with "Error
+# creating a MFX session: -9" and only VAAPI works.
 RUN apk add --no-cache \
     python3 \
     py3-pip \
@@ -193,20 +187,15 @@ RUN apk add --no-cache \
     libavif \
     libavif-apps \
     libva \
+    libva-utils \
     libva-intel-driver \
     intel-media-driver \
+    onevpl-intel-gpu \
     mesa-va-gallium \
     pciutils \
     dos2unix \
     cairo \
-    mesa-dri-gallium && \
-    # Install libva-utils from the edge community repository explicitly
-    apk add --no-cache libva-utils --repository=https://dl-cdn.alpinelinux.org/alpine/edge/community
-
-# Intel VPL GPU runtime so ffmpeg's QSV path can create MFX sessions on
-# Arc/Gen12+ (see the vpl-runtime stage). The libvpl dispatcher dlopens
-# libmfx-gen.so.1.2 from the default library path.
-COPY --from=vpl-runtime /opt/vpl/ /usr/lib/
+    mesa-dri-gallium
 
 # Vulkan runtime: loader + Mesa drivers. NVIDIA users get their driver injected
 # by the NVIDIA Container Toolkit at runtime, so no Mesa NVIDIA driver is
@@ -224,7 +213,7 @@ RUN if [ "$WHISPER_GPU" = "vulkan" ]; then \
 # that needs dos2unix.
 RUN chmod +x /usr/src/app/scripts/*.py
 
-# The default user of node:25.2.1-alpine is 'node' with UID/GID 1000
+# The default user of the node image is 'node' with UID/GID 1000
 # Create the logs and whisper-models directories and set ownership to the 'node' user.
 # whisper-models holds whisper.cpp ggml model files, downloaded lazily at runtime.
 RUN mkdir -p /usr/src/app/logs /usr/src/app/whisper-models && \
