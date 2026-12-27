@@ -105,7 +105,7 @@ A reader who generalizes §1.1 to "everything on disk is sacred" would wrongly p
 
 ### 1.3 SQLite: derived state, with named exceptions
 
-SQLite is split across four physical files (`DB_PATHS` in `node/sqliteDatabase.mjs`): `media.db` (movies, tv_shows, cooldown tables, metadata_hashes; the retired blurhash_hashes table is dropped at startup by `dropRetiredTables()`), `process_tracking.db` (process_queue), `tmdb_cache.db` (tmdb_cache, tmdb_blurhash_cache), and `discord_intros.db`.
+SQLite is split across five physical files (`DB_PATHS` in `node/sqliteDatabase.mjs`): `media.db` (movies, tv_shows, cooldown tables, metadata_hashes; the retired blurhash_hashes table is dropped at startup by `dropRetiredTables()`), `process_tracking.db` (process_queue), `tmdb_cache.db` (tmdb_cache, tmdb_blurhash_cache), `discord_intros.db`, and `caption_checks.db` (caption_checks, caption_check_state).
 
 The one-way flow is enforced structurally, not just by convention: every write to the `movies`/`tv_shows` tables goes through `node/components/media-scanner/data-access/scanner-repository.mjs` (`saveMovie()` / `saveTVShow()`), which is called only from the scanners. `node/app.mjs` imports `insertOrUpdateMovie` / `insertOrUpdateTVShow` from `node/sqliteDatabase.mjs` but never calls them — a dead import that corroborates the one-way direction rather than contradicting it.
 
@@ -118,7 +118,7 @@ Not all derived state is equally cheap to rebuild. The tiers:
 | 2 | Read + parse an existing file | `movies.metadata` / `tv_shows.metadata` (mirror `metadata.json`), `backdrop_focal` (mirrors `tmdb.config`), `metadata_hashes` rows (recomputed from row data — which since Branch 1 carries the `metadata.json` content fingerprint for both types — by `generateMovieHashes()` / `generateTVShowHashes()` in `node/sqlite/metadataHashes.mjs`) |
 | 3 | Deterministic external-process compute, cached in a sidecar | `_id` (SHA-256 of the mediainfo header, via `node/infoManager.mjs`), blurhashes |
 | 4 | Heavier or external-dependent compute | `backdrop_focal_suggested` (face-detection), `tmdb_cache` rows (network fetch) |
-| 5 | **Not derivable — the genuine exceptions** | `missing_data_media` and `episode_metadata_missing` cooldown timestamps (scanner retry history), and `discord_intros` (bot action history — a user greeted once must not be greeted again) |
+| 5 | **Not derivable — the genuine exceptions** | `missing_data_media` and `episode_metadata_missing` cooldown timestamps (scanner retry history), and `discord_intros` (bot action history — a user greeted once must not be greeted again), and `caption_checks` (what the check of new captions found, and since when it runs; losing it is harmless: checking starts over from that moment) |
 
 Tier 5 is why "SQLite is a rebuildable cache" cannot be stated without qualification. Losing the cooldown tables is *harmless but real* (retries resume immediately instead of honoring cooldowns); losing `discord_intros` causes visible duplicate bot behavior. `process_queue` in `process_tracking.db` structurally resembles action history and was once suspected of belonging in this tier, but its lifecycle has since been traced end-to-end: it is disposable operational telemetry — losing it costs nothing but progress-display history (see the process-tracking entry in §3) — so it does not merit the Tier-5 durability posture.
 
@@ -207,13 +207,13 @@ One entry per subsystem. Each entry states what the subsystem owns (its exclusiv
 
 ### 2.6 SQLite persistence
 
-**Owns:** Four physical database files and their schemas, declared in `node/sqliteDatabase.mjs`: `media.db` (main movies/TV tables plus metadata hashes), `process_tracking.db` (the process/step queue behind the `/processes` endpoints, managed by `node/sqlite/processTracking.mjs`), `tmdb_cache.db` (the TMDB response cache), and `discord_intros.db` (Discord introduction-DM history, `node/sqlite/discordIntros.mjs`). Access goes through `initializeDatabase(dbType)` / `releaseDatabase(db)`.
+**Owns:** Five physical database files and their schemas, declared in `node/sqliteDatabase.mjs`: `media.db` (main movies/TV tables plus metadata hashes), `process_tracking.db` (the process/step queue behind the `/processes` endpoints, managed by `node/sqlite/processTracking.mjs`), `tmdb_cache.db` (the TMDB response cache), `discord_intros.db` (Discord introduction-DM history, `node/sqlite/discordIntros.mjs`), and `caption_checks.db` (the check of new captions, `node/sqlite/captionChecks.mjs`). Access goes through `initializeDatabase(dbType)` / `releaseDatabase(db)`.
 
 **Does not own:** Ground truth. The movies/TV tables are derived state mirroring the filesystem — the DB is a one-way sink and is never used to reconstruct `metadata.json`, `tmdb.config`, or images (see §1). The exceptions that are genuinely non-derivable are the bookkeeping tables (retry cooldowns and Discord intro history); the process-tracking queue, by contrast, is disposable operational telemetry (see the process-tracking entry in §3). Note that not all backend state is SQLite: a MongoDB tier (via `node/lib/mongo.mjs` and `node/database.mjs`) holds the auto-sync gate, the auto-captions config, and the Discord-user-to-admin linkage (see 2.7, 2.10, 2.12).
 
 **Key files:**
 - `node/sqliteDatabase.mjs`
-- `node/sqlite/metadataHashes.mjs`, `node/sqlite/tmdbBlurhashCache.mjs`, `node/sqlite/processTracking.mjs`, `node/sqlite/discordIntros.mjs`
+- `node/sqlite/metadataHashes.mjs`, `node/sqlite/tmdbBlurhashCache.mjs`, `node/sqlite/processTracking.mjs`, `node/sqlite/discordIntros.mjs`, `node/sqlite/captionChecks.mjs`
 
 ### 2.7 Frontend sync
 
@@ -259,13 +259,23 @@ One entry per subsystem. Each entry states what the subsystem owns (its exclusiv
 
 The Whisper model is the admin's choice (`autoCaptions.model`, picked in the frontend's settings). `domain/caption-models.mjs` is the list on offer, with each model's download size, memory need and whether it knows only English; `GET /api/captions/health` publishes it with what this server makes of each (`problem`, `warning`, `installed`). To offer another model, add it there: the frontend shows whatever is reported. Three rules follow from the model, and `getAutoCaptionsConfig` applies the first two for every reader (stubs, hashes, cache keys, jobs): an English-only model (`.en`) offers English alone; a server that cannot run the model (on the CPU, it needs more than the container's memory limit) offers no language; and `prepareCaptionModel`, run every minute, downloads a configured model that is missing, so neither a new choice nor a new container makes the first viewer wait. A failed download is tried again after ten minutes.
 
+**The check of new captions** (`node/components/caption-check/`) compares caption files that others put beside a video with that video, and reports the ones that look wrong. It changes and removes nothing. It is off until `app_config.settings` holds `{ name: 'captionCheck', value: { enabled: true } }`, which the frontend's settings page writes. `checkNewCaptions` runs every five minutes over the captions the scanner recorded (`listCaptionsSince` in `node/sqlite/libraryCaptions.mjs`): those written after the check was turned on (`since`), once they have been left alone for ten minutes, because a downloader may still be re-timing them. The captions this server makes itself (`.auto.srt`) are left out.
+
+- *A caption in a language the film speaks* is compared with the sound. Samples of 30 s, spread over the film, are transcribed with the time of every word (`transcribeWords`); each run of three words is looked up in the whole caption, and where most runs of a sample agree on one offset, that is how late the caption is there (`domain/speech-match.mjs`). Six samples are enough when all of them fit; otherwise six more are taken, and where the film has little speech, up to six at the caption's wordiest moments (`domain/sample-plan.mjs`). When the words are not found, or are heard where the caption has none, the film's other tracks in the language are listened to as well before that is held against the caption: a track with a narrator describing the picture is not always marked as one.
+- *A caption in another language* is compared by timing alone with a caption of the same video that has passed the sound check (`domain/timing-match.mjs`): people speak when they speak, whatever the language. Without one it stays `unchecked`, and is looked at again when one passes.
+- *The verdict* (`domain/verdict.mjs`) follows from the offsets: `fits`, `other-text` (another film or episode, or a commentary), `other-cut` (the offset changes along the way), `speed` (made for another frame rate), `shifted`, `incomplete`, or `too-little` speech to tell. Off by less than two seconds fits. The words of a dub differ from its captions, so words that do not match only count against the title's original language.
+
+It uses the model and threads of the `autoCaptions` settings, and works whether or not auto-captions are on. Each caption is a task of its own under `TaskType.CAPTION_GENERATE`, so somebody waiting for a caption waits for one check at most. A check that breaks down is tried three times. What is found is on record per file in `caption_checks.db` and served by `GET /api/captions/checks`.
+
 **Does not own:** Video/audio transcoding (2.11) or subtitle file placement decisions during scans (scanner domain, `subtitle-filename.mjs`).
 
 **Key files:**
 - `node/chapter-generator.mjs`
 - `node/components/caption-generator/` — `index.mjs`, `data-access/caption-config.mjs`, `domain/` (audio-extractor, audio-track, caption-audit, caption-models, caption-stubs, srt-postprocess, target-resolver), `entry-points/caption-controller.mjs`
+- `node/components/caption-check/` — `index.mjs`, `data-access/check-config.mjs`, `domain/` (caption-text, sample-plan, speech-match, timing-match, verdict), `entry-points/caption-checker.mjs`
+- `node/sqlite/captionChecks.mjs`, `node/sqlite/libraryCaptions.mjs`
 - `node/lib/whisper.mjs`
-- `node/routes/captions.mjs` — caption track/job/health routes
+- `node/routes/captions.mjs` — caption track/job/health/checks routes
 - `node/components/media-scanner/domain/subtitle-filename.mjs`
 
 ### 2.11 Video / HLS / transcode / sprite-frame cache pipeline — *shallow-surveyed*
@@ -587,6 +597,7 @@ Operator-supplied field-level replacements, applied by the generator on every wr
 | `process_queue` row | SQLite `processTracking` | Operational telemetry — fully disposable | No delete in production paths; upsert-bounded |
 | In-memory task/job registries | Process memory | Disposable by design | Lost on restart |
 | `discord_intros` row | SQLite `discordIntros` | **No** — records an external side effect | Manual helpers only |
+| `caption_checks` row | SQLite `captionChecks` | **No** — but only a report | Deleted when its caption file is gone |
 | Caption temp files | `CAPTIONS_TMP_DIR` | Yes | Per-job `finally` + startup orphan sweep |
 | Chapter `.vtt` files | Media directories | Yes (from mp4 chapter atoms) | **None** — generated-if-absent, never invalidated |
 | Pristine-base column (`pristine_metadata`) | SQLite `main` | Yes (from a genuine TMDB fetch) | Column + population shipped (Branch 1); trust/merge semantics decided — not yet implemented |
@@ -681,7 +692,7 @@ This table is **genuinely non-derivable**: it records an external side effect (a
 
 All in `node/components/caption-generator/entry-points/caption-controller.mjs`.
 
-**Temp files.** Each job derives a `sha1(videoPath)`-prefixed `.wav` and `.srt` in `CAPTIONS_TMP_DIR` (default `<cache>/captions`). Lifecycle: *created during `runJob()`* → *consumed* (post-processed SRT is atomically renamed into the media folder as the durable artifact) → *deleted in the job's `finally`* regardless of success. Only a crash mid-job can strand them.
+**Temp files.** Each job derives a `sha1(videoPath)`-prefixed `.wav` and `.srt` in `CAPTIONS_TMP_DIR` (default `<cache>/captions`). Lifecycle: *created during `runJob()`* → *consumed* (post-processed SRT is atomically renamed into the media folder as the durable artifact) → *deleted in the job's `finally`* regardless of success. Only a crash mid-job can strand them. The check of new captions (2.10) puts its samples there too, as `check-<id>-<n>.wav`, under the same rules.
 
 **In-memory registry.** `jobs` (jobId → state) and `dedupeIndex` (`videoPath::lang` → jobId) Maps. *Queued* → *running* → *succeeded/failed*; the dedupe entry is removed on terminal state, so a concurrent request for the same (video, language) joins the in-flight job instead of double-transcribing (`findInflightJob()`). Capped at 500 entries with LRU pruning of terminal jobs (`pruneJobsIfNeeded()`). Explicitly lost on restart by design — the `.auto.srt` on disk is the durable record, so re-enqueue is cheap and self-healing. Job status mirrors into `process_queue` (type `caption`) via best-effort `trackProcess()` writes that swallow SQLite errors.
 
@@ -832,7 +843,7 @@ The backend must not encode assumptions about frontend internals beyond the hash
 
 ### 4.8 Caption concurrency: the task manager owns it
 
-**Contract.** Caption generation concurrency is owned solely by the hardcoded limit in `node/lib/taskManager.mjs`: `concurrencyLimits[TaskType.CAPTION_GENERATE] = 1`.
+**Contract.** Caption generation concurrency is owned solely by the hardcoded limit in `node/lib/taskManager.mjs`: `concurrencyLimits[TaskType.CAPTION_GENERATE] = 1`. The check of new captions (2.10) runs under the same limit.
 
 **Implemented (C-2, this branch):** the formerly dead `maxConcurrent` field is **removed** from the caption-config `DEFAULTS` in `node/components/caption-generator/data-access/caption-config.mjs` (nothing anywhere read it — it never fed the task manager despite appearing to be the tunable for exactly that), and `plans/AUTO_GENERATED_CAPTIONS.md` carries a correction where it claimed the wiring existed. A deployed Mongo `autoCaptions` doc that still contains the old field passes through `getAutoCaptionsConfig()`'s spread-merge harmlessly; nothing may start reading it. If per-deployment tuning is ever wanted, it must be built through a task-manager setter, never a second reader of a config field.
 
@@ -934,6 +945,7 @@ Every route in this module is `admin`. The title/name path segments in this modu
 | GET | `/api/captions/track/tv/:show/:lang/:season/:episode` | none to read; user to trigger | Same, for a TV episode. | |
 | GET | `/api/captions/jobs/:jobId` | none | Poll a caption job's status. | Job IDs are `cap-<ms timestamp>-<8 random hex chars>` (~32 bits of entropy) — hard to enumerate over HTTP but not full UUIDs; the unauthenticated poll relies on that plus the jobs map being small and short-lived. |
 | GET | `/api/captions/health` | webhook-or-admin | Caption engine state, queue, and the models an admin can choose from. | `status`: `disabled`, `unavailable`, `preparing` (the model is being downloaded), `degraded` or `ready`, with the reason in `statusReason`. `models[]` is what the frontend's picker shows. Never cached. |
+| GET | `/api/captions/checks` | webhook-or-admin | What the check of new captions found: `enabled`, `since`, `problem` (why nothing can be checked now), `waiting`, `counts`, and `items[]`, every caption that does not simply fit. | An item's `wouldReject` is true when the caption was found to be wrong and false when it could not be checked. Report only. Never cached. |
 | POST | `/api/admin/captions/generate` | admin (+ rate limit) | Manually enqueue a caption-generation job (optional `force`). | Same 422 as the track route. |
 | POST | `/api/admin/captions/audit` | admin | Report the auto-captions on disk that are orphaned, have no audio in their language, or were made from the wrong track. Body `{ "apply": true, "madeBefore": "<ISO date-time>" \| "start" }` removes the first two kinds and queues the third again. | Reports only without `apply: true`; `apply` without `madeBefore` is a 400. `"start"` is this process's start time, right for the first run after the deploy that introduced track selection. |
 

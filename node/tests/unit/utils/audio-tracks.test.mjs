@@ -12,6 +12,7 @@ import {
   comparableLanguage,
   ordinaryTracks,
   trackInLanguage,
+  tracksInLanguage,
   preferredAudioLanguageFromEnvironment,
 } from '../../../utils/audioTracks.mjs';
 
@@ -65,6 +66,17 @@ describe('ordinaryTracks', () => {
   it('is every track when none is ordinary', () => {
     const tracks = [track(0, 'eng', { commentary: true })];
     expect(ordinaryTracks(tracks)).toEqual(tracks);
+  });
+});
+
+describe('tracksInLanguage', () => {
+  it('lists the ordinary ones tagged with the language, the default one first', () => {
+    const tracks = [
+      track(0, 'eng'), track(1, 'ita'), track(2, 'eng', { commentary: true }), track(3, 'eng', { isDefault: true }), track(4, 'eng'),
+    ];
+    expect(tracksInLanguage(tracks, 'en')).toEqual([tracks[3], tracks[0], tracks[4]]);
+    expect(tracksInLanguage(tracks, 'de')).toEqual([]);
+    expect(tracksInLanguage(null, 'en')).toEqual([]);
   });
 });
 

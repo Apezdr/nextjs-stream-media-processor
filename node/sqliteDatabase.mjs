@@ -7,6 +7,7 @@ import { withDbQuerySpan, withDbTransactionSpan, withDbConnectionSpan } from './
 import { initializeMetadataHashesTable } from './sqlite/metadataHashes.mjs';
 import { initializeTmdbBlurhashCacheTable } from './sqlite/tmdbBlurhashCache.mjs';
 import { initializeDiscordIntrosTable } from './sqlite/discordIntros.mjs';
+import { initializeCaptionChecksTables } from './sqlite/captionChecks.mjs';
 import { createHash } from 'crypto';
 import { fileExists } from './utils/utils.mjs';
 import { currentPayloadSignature } from './lib/payloadVersion.mjs';
@@ -25,7 +26,8 @@ const dbFilePaths = {
   main: join(dbDirectory, 'media.db'),
   processTracking: join(dbDirectory, 'process_tracking.db'),
   tmdbCache: join(dbDirectory, 'tmdb_cache.db'),
-  discordIntros: join(dbDirectory, 'discord_intros.db')
+  discordIntros: join(dbDirectory, 'discord_intros.db'),
+  captionChecks: join(dbDirectory, 'caption_checks.db')
 };
 
 /**
@@ -415,6 +417,11 @@ export async function initializeSchema(dbType, db) {
 
   if (dbType === "discordIntros") {
     await initializeDiscordIntrosTable(db);
+    return;
+  }
+
+  if (dbType === "captionChecks") {
+    await initializeCaptionChecksTables(db);
   }
 }
 

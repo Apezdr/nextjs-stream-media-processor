@@ -37,7 +37,7 @@ export const LOG_AREAS = [
       'videoHandler', 'range-file',
     ],
   },
-  { id: 'captions', label: 'Captions', categories: ['caption-config', 'caption-controller', 'captions-routes', 'whisper'] },
+  { id: 'captions', label: 'Captions', categories: ['caption-check', 'caption-config', 'caption-controller', 'captions-routes', 'whisper'] },
   {
     id: 'discord',
     label: 'Discord & notifications',

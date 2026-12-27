@@ -26,6 +26,7 @@ import {
   injectMovieStubs,
   injectTvStubs
 } from "./components/caption-generator/index.mjs";
+import { checkNewCaptions } from "./components/caption-check/index.mjs";
 import { authenticateWebhookOrUser } from "./middleware/auth.mjs";
 import { httpRouteMiddleware } from "./middleware/telemetryMiddleware.mjs";
 import { safeJoin, PathTraversalError, fileExists, ensureCacheDirs, mainCacheDir, generalCacheDir, spritesheetCacheDir, framesCacheDir, videoClipsCacheDir, getStoredBlurhash, calculateDirectoryHash, getLastModifiedTime, clearSpritesheetCache, clearFramesCache, clearGeneralCache, convertToAvif, generateCacheKey, deriveEpisodeTitle, shouldUseAvif } from "./utils/utils.mjs";
@@ -898,6 +899,14 @@ function scheduleTasks() {
   scheduleJob("* * * * *", () => {
     prepareCaptionModel().catch(error => {
       logger.error(`Could not prepare the caption model: ${error.message}`);
+    });
+  });
+
+  // Compare the captions that arrived with their films. Each one checked is a
+  // task of its own, enqueued by the pass.
+  scheduleJob("*/5 * * * *", () => {
+    checkNewCaptions().catch(error => {
+      logger.error(`Could not check the new captions: ${error.message}`);
     });
   });
   
