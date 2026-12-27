@@ -12,8 +12,9 @@ import { executeFFmpeg } from '../../../ffmpeg/ffmpeg.mjs';
  * @param {string} videoPath   - Source media file
  * @param {string} wavPath     - Destination WAV file
  * @param {number} streamIndex - The audio track's stream index in the file
+ * @param {{ start: number, length: number }} [part] - Only this part, in seconds; the whole track without it
  */
-export async function extractAudio(videoPath, wavPath, streamIndex) {
+export async function extractAudio(videoPath, wavPath, streamIndex, part) {
   if (!Number.isInteger(streamIndex) || streamIndex < 0) {
     throw new Error(`extractAudio needs the audio track's stream index, got ${streamIndex}`);
   }
@@ -22,7 +23,10 @@ export async function extractAudio(videoPath, wavPath, streamIndex) {
 
   await executeFFmpeg([
     '-y',
+    // Before -i: ffmpeg goes straight there instead of reading up to it.
+    ...(part ? ['-ss', String(part.start)] : []),
     '-i', videoPath,
+    ...(part ? ['-t', String(part.length)] : []),
     '-map', `0:${streamIndex}`,
     '-vn',
     '-ac', '1',

@@ -69,6 +69,13 @@ describe('modelProblem', () => {
     expect(modelProblem('small.en')).toMatch(/^Needs about \d+ MB of memory; this server allows 448 MB$/);
   });
 
+  it('counts what the job needs on top of the model', () => {
+    process.env.WHISPER_GPU_BACKEND = 'none';
+    limitTo(448 * MB);
+    expect(modelProblem('base.en', 78 * MB)).toBeNull();
+    expect(modelProblem('base.en', 79 * MB)).toMatch(/^Needs about 449 MB of memory/);
+  });
+
   it('refuses nothing where the memory has no limit (0, or an enormous number)', () => {
     process.env.WHISPER_GPU_BACKEND = 'none';
     for (const unlimited of [0, 18446744073709552000]) {

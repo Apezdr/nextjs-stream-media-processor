@@ -82,6 +82,12 @@ export function memoryLimitBytes() {
   return limit > 0 ? Math.min(limit, totalmem()) : totalmem();
 }
 
+/**
+ * How much more memory a model takes to give the time of every word
+ * (transcribeWords): measured, 85 MB for base.en and up to 270 MB for the others.
+ */
+export const WORD_TIMES_MEMORY_BYTES = 300 * MB;
+
 const megabytes = (bytes) => `${Math.round(bytes / MB)} MB`;
 
 /**
@@ -91,11 +97,14 @@ const megabytes = (bytes) => `${Math.round(bytes / MB)} MB`;
  * anyway, it would have the kernel kill something in this container, which may
  * be the API. With a GPU the model lives in the card's memory, whose size
  * whisper-cli does not say, so nothing is refused there.
+ *
+ * @param {string} modelName
+ * @param {number} [extraBytes] - What the job at hand needs on top
  */
-export function modelProblem(modelName) {
+export function modelProblem(modelName, extraBytes = 0) {
   if (!isModelName(modelName)) return `"${modelName}" is not a Whisper model name`;
 
-  const needs = CAPTION_MODELS.find((model) => model.name === modelName)?.memoryBytes;
+  const needs = CAPTION_MODELS.find((model) => model.name === modelName)?.memoryBytes + extraBytes;
   const limit = memoryLimitBytes();
   if (gpuBackend() === 'none' && needs > limit) {
     return `Needs about ${megabytes(needs)} of memory; this server allows ${megabytes(limit)}`;

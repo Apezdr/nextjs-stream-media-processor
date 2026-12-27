@@ -163,6 +163,105 @@ export function parseLatestSegmentEndSec(buffer) {
   return Number(h) * 3600 + Number(m) * 60 + Number(s) + Number(ms) / 1000;
 }
 
+/** Run whisper-cli to its end, handing each piece of its output to `onOutput`. */
+async function runWhisper(args, onOutput = () => {}) {
+  logger.debug(`Running whisper-cli: ${WHISPER_BIN} ${args.join(' ')}`);
+
+  await new Promise((resolve, reject) => {
+    const child = spawn(WHISPER_BIN, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+
+    let output = '';
+    const handleChunk = chunk => {
+      const text = chunk.toString();
+      output += text;
+      logger.debug(`[whisper-cli] ${text.trim()}`);
+      onOutput(text);
+    };
+
+    // whisper-cli writes everything to stdout by default; some builds also emit to stderr.
+    child.stdout.on('data', handleChunk);
+    child.stderr.on('data', handleChunk);
+
+    child.on('error', err => {
+      if (err.code === 'ENOENT') {
+        return reject(new Error(
+          `whisper-cli not found at "${WHISPER_BIN}". Install whisper.cpp ` +
+          `(https://github.com/ggml-org/whisper.cpp) and either put whisper-cli on PATH ` +
+          `or set the WHISPER_BIN env var to the absolute path. (When running in Docker, ` +
+          `the included build handles this automatically.)`
+        ));
+      }
+      reject(new Error(`whisper-cli failed to start: ${err.message}`));
+    });
+    child.on('close', (code, signal) => {
+      if (signal) return reject(new Error(`whisper-cli killed by signal ${signal}`));
+      if (code !== 0) return reject(new Error(`whisper-cli exited with code ${code}: ${output.slice(-500)}`));
+      resolve();
+    });
+  });
+}
+
+/**
+ * The words of one WAV from whisper-cli's full JSON, which lists tokens: a word
+ * is a token that begins with a space and those after it that do not.
+ */
+function wordsOf(json) {
+  const words = [];
+  for (const { tokens } of json.transcription) {
+    let isNew = true; // a segment begins a word, with or without the space
+    for (const { text, t_dtw: at } of tokens) {
+      if (/^\[_[A-Z]/.test(text)) continue; // [_BEG_], [_TT_150]: whisper's own marks
+      if (isNew || text.startsWith(' ')) words.push({ at: at / 100, text });
+      else words.at(-1).text += text;
+      isNew = false;
+    }
+  }
+  // Read as Latin-1 (see below), so each character is still a byte of UTF-8.
+  return words.map(({ at, text }) => ({ at, text: Buffer.from(text, 'latin1').toString('utf8') }));
+}
+
+/**
+ * Transcribe short WAV files (16 kHz mono PCM) with the time of every word.
+ * All of them in one run, so the model is loaded once. whisper-cli writes a
+ * .json beside each WAV; it is read and removed.
+ *
+ * The times come from aligning the words with the sound ("DTW"). The ones
+ * whisper gives without it are a guess: after a pause, or over music, a whole
+ * line can be some seconds early.
+ *
+ * @param {Object} opts
+ * @param {string[]} opts.wavPaths
+ * @param {string} opts.modelName
+ * @param {string} [opts.language] - ISO 639-1 code, default "en"
+ * @param {number} [opts.threads]  - CPU thread count, default 4
+ * @returns {Promise<Array<Array<{ at: number, text: string }>>>} Per WAV, its
+ *   words with the second each is said at
+ */
+export async function transcribeWords({ wavPaths, modelName, language = 'en', threads = 4 }) {
+  const modelPath = await ensureModel(modelName);
+  try {
+    await runWhisper([
+      '-m', modelPath,
+      '-l', language,
+      '-t', String(threads),
+      // The alignment is set per model, under a name without the quantization and
+      // with dots: "large-v3-turbo-q5_0" is "large.v3.turbo".
+      '-dtw', modelName.replace(/-q\d.*$/, '').replaceAll('-', '.'),
+      '-nfa',     // whisper.cpp cannot align with flash attention on
+      '-mc', '0', // samples are separate: none is context for the next
+      '-ojf',
+      ...wavPaths.flatMap((wavPath) => ['-f', wavPath]),
+    ]);
+    // A character can be split over two tokens, which as UTF-8 would lose both
+    // halves. Latin-1 keeps every byte until the tokens are put together.
+    return await Promise.all(wavPaths.map(async (wavPath) =>
+      wordsOf(JSON.parse(await fs.readFile(`${wavPath}.json`, 'latin1')))
+    ));
+  } finally {
+    await Promise.all(wavPaths.map((wavPath) => fs.unlink(`${wavPath}.json`).catch(() => {})));
+  }
+}
+
 /**
  * Run whisper-cli on a 16 kHz mono PCM WAV file and produce an SRT file.
  *
@@ -196,60 +295,28 @@ export async function transcribe({
     '-of', outputBase
   ];
 
-  logger.debug(`Running whisper-cli: ${WHISPER_BIN} ${args.join(' ')}`);
+  let progressBuffer = '';
+  let lastReportedPct = -1;
+  await runWhisper(args, (text) => {
+    progressBuffer += text;
+    // Cap buffer size — only the most recent chunk matters for parsing
+    if (progressBuffer.length > 4096) {
+      progressBuffer = progressBuffer.slice(-2048);
+    }
 
-  await new Promise((resolve, reject) => {
-    const child = spawn(WHISPER_BIN, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-
-    let stderr = '';
-    let progressBuffer = '';
-    let lastReportedPct = -1;
-
-    const handleChunk = chunk => {
-      const text = chunk.toString();
-      stderr += text;
-      progressBuffer += text;
-      // Cap buffer size — only the most recent chunk matters for parsing
-      if (progressBuffer.length > 4096) {
-        progressBuffer = progressBuffer.slice(-2048);
-      }
-      logger.debug(`[whisper-cli] ${text.trim()}`);
-
-      if (onProgress && audioDurationSec && audioDurationSec > 0) {
-        const endSec = parseLatestSegmentEndSec(progressBuffer);
-        if (endSec !== null) {
-          const pct = Math.min(1, endSec / audioDurationSec);
-          // Only report when it moves at least 1% to avoid log/state thrash
-          if (pct - lastReportedPct >= 0.01) {
-            lastReportedPct = pct;
-            try { onProgress(pct); } catch { /* ignore */ }
-          }
+    if (onProgress && audioDurationSec && audioDurationSec > 0) {
+      const endSec = parseLatestSegmentEndSec(progressBuffer);
+      if (endSec !== null) {
+        const pct = Math.min(1, endSec / audioDurationSec);
+        // Only report when it moves at least 1% to avoid log/state thrash
+        if (pct - lastReportedPct >= 0.01) {
+          lastReportedPct = pct;
+          try { onProgress(pct); } catch { /* ignore */ }
         }
       }
-    };
-
-    // whisper-cli writes everything to stdout by default; some builds also emit to stderr.
-    child.stdout.on('data', handleChunk);
-    child.stderr.on('data', handleChunk);
-
-    child.on('error', err => {
-      if (err.code === 'ENOENT') {
-        return reject(new Error(
-          `whisper-cli not found at "${WHISPER_BIN}". Install whisper.cpp ` +
-          `(https://github.com/ggml-org/whisper.cpp) and either put whisper-cli on PATH ` +
-          `or set the WHISPER_BIN env var to the absolute path. (When running in Docker, ` +
-          `the included build handles this automatically.)`
-        ));
-      }
-      reject(new Error(`whisper-cli failed to start: ${err.message}`));
-    });
-    child.on('close', (code, signal) => {
-      if (signal) return reject(new Error(`whisper-cli killed by signal ${signal}`));
-      if (code !== 0) return reject(new Error(`whisper-cli exited with code ${code}: ${stderr.slice(-500)}`));
-      if (onProgress) try { onProgress(1); } catch { /* ignore */ }
-      resolve();
-    });
+    }
   });
+  if (onProgress) try { onProgress(1); } catch { /* ignore */ }
 
   const srtPath = `${outputBase}.srt`;
   if (!(await fileExists(srtPath))) {

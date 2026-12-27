@@ -46,7 +46,20 @@ export function ordinaryTracks(tracks) {
   return ordinary.length > 0 ? ordinary : tracks;
 }
 
-const defaultOrFirst = (tracks) => tracks.find((track) => track.isDefault) || tracks[0];
+/**
+ * The ordinary tracks tagged with a language, the default one first.
+ *
+ * @param {Array<Object>} tracks - In file order
+ * @param {string} langCode
+ * @returns {Array<Object>}
+ */
+export function tracksInLanguage(tracks, langCode) {
+  if (!Array.isArray(tracks) || tracks.length === 0) return [];
+  const wanted = comparableLanguage(langCode);
+  return ordinaryTracks(tracks)
+    .filter((track) => taggedLanguage(track) === wanted)
+    .sort((a, b) => Number(Boolean(b.isDefault)) - Number(Boolean(a.isDefault)));
+}
 
 /**
  * The ordinary track tagged with a language: the default one among several,
@@ -57,10 +70,7 @@ const defaultOrFirst = (tracks) => tracks.find((track) => track.isDefault) || tr
  * @returns {Object|null}
  */
 export function trackInLanguage(tracks, langCode) {
-  if (!Array.isArray(tracks) || tracks.length === 0) return null;
-  const wanted = comparableLanguage(langCode);
-  const inLanguage = ordinaryTracks(tracks).filter((track) => taggedLanguage(track) === wanted);
-  return inLanguage.length > 0 ? defaultOrFirst(inLanguage) : null;
+  return tracksInLanguage(tracks, langCode)[0] ?? null;
 }
 
 /**

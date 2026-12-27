@@ -7,6 +7,7 @@ export {
   getHealthSnapshot,
   prepareCaptionModel,
   auditAutoCaptions,
+  CAPTIONS_TMP_DIR,
   CaptionAuditInputError,
   FeatureDisabledError,
   LanguageNotAllowedError,

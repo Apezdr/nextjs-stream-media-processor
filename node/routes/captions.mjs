@@ -25,6 +25,7 @@ import {
   TargetExistsError,
   NoCaptionAudioError
 } from '../components/caption-generator/index.mjs';
+import { getCaptionCheckReport } from '../components/caption-check/index.mjs';
 
 const logger = createCategoryLogger('captions-routes');
 
@@ -56,6 +57,7 @@ async function tryAttachUser(req) {
  * - GET  /api/captions/track/tv/:show/:lang/:season/:episode
  * - GET  /api/captions/jobs/:jobId                     (public — IDs unguessable)
  * - GET  /api/captions/health                          (webhook OR admin)
+ * - GET  /api/captions/checks                          (webhook OR admin)
  * - POST /api/admin/captions/generate                  (admin)
  * - POST /api/admin/captions/audit                     (admin)
  */
@@ -175,6 +177,18 @@ export function setupCaptionsRoutes() {
         message: err.message,
         timestamp: new Date().toISOString()
       });
+    }
+  });
+
+  // ---- What the check of new captions found -------------------------------
+
+  router.get('/captions/checks', authenticateWebhookOrUser, async (req, res) => {
+    try {
+      res.set('Cache-Control', 'no-store');
+      return res.json(await getCaptionCheckReport());
+    } catch (err) {
+      logger.error(`Failed to read the caption checks: ${err.message}`);
+      return res.status(500).json({ error: err.message });
     }
   });
 

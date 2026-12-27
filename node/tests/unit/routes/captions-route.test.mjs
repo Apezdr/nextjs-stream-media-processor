@@ -35,6 +35,8 @@ jest.unstable_mockModule('../../../components/caption-generator/index.mjs', () =
   auditAutoCaptions: jest.fn(),
   getHealthSnapshot: async () => ({ status: 'ready', models: [{ name: 'small.en' }], queue: {} }),
 }));
+const getCaptionCheckReport = jest.fn();
+jest.unstable_mockModule('../../../components/caption-check/index.mjs', () => ({ getCaptionCheckReport }));
 
 let server;
 let baseUrl;
@@ -65,6 +67,29 @@ describe('GET /api/captions/health', () => {
 
   it('refuses a caller with no credentials', async () => {
     expect((await fetch(`${baseUrl}/api/captions/health`)).status).toBe(401);
+  });
+});
+
+describe('GET /api/captions/checks', () => {
+  const report = { enabled: true, items: [{ title: 'A Film', verdict: 'shifted' }] };
+
+  it("answers the frontend's webhook ID with the report, and never from a cache", async () => {
+    getCaptionCheckReport.mockResolvedValueOnce(report);
+    const res = await fetch(`${baseUrl}/api/captions/checks`, { headers: { 'x-webhook-id': 'test-webhook-id' } });
+    expect(res.status).toBe(200);
+    expect(res.headers.get('cache-control')).toBe('no-store');
+    expect(await res.json()).toEqual(report);
+  });
+
+  it('refuses a caller with no credentials', async () => {
+    expect((await fetch(`${baseUrl}/api/captions/checks`)).status).toBe(401);
+  });
+
+  it('says so when the report cannot be read', async () => {
+    getCaptionCheckReport.mockRejectedValueOnce(new Error('database is locked'));
+    const res = await fetch(`${baseUrl}/api/captions/checks`, { headers: { 'x-webhook-id': 'test-webhook-id' } });
+    expect(res.status).toBe(500);
+    expect(await res.json()).toEqual({ error: 'database is locked' });
   });
 });
 
