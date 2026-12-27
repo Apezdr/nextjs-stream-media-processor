@@ -22,6 +22,7 @@ import { initializeTmdbBlurhashCacheTable } from "./sqlite/tmdbBlurhashCache.mjs
 import { setupRoutes } from "./routes/index.mjs";
 import {
   sweepOrphanTempFiles as sweepOrphanCaptionTempFiles,
+  prepareCaptionModel,
   injectMovieStubs,
   injectTvStubs
 } from "./components/caption-generator/index.mjs";
@@ -889,6 +890,15 @@ function scheduleTasks() {
   // Changed from specific minutes to reduce SQLITE_BUSY errors
   scheduleJob("*/3 * * * *", () => {
     runGenerateList().catch(logger.error);
+  });
+
+  // The caption model is chosen in the frontend's settings and written to
+  // Mongo, so a new choice is noticed here. Not a task: a download waits on
+  // the network, and a caption job that needs the model joins it.
+  scheduleJob("* * * * *", () => {
+    prepareCaptionModel().catch(error => {
+      logger.error(`Could not prepare the caption model: ${error.message}`);
+    });
   });
   
   // Schedule metadata hash updates - runs at 5, 20, 35, 50 minutes past the hour

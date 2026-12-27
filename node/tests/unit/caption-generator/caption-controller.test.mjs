@@ -56,6 +56,7 @@ jest.unstable_mockModule(
 );
 jest.unstable_mockModule('../../../lib/whisper.mjs', () => ({
   transcribe: jest.fn(async () => 'mock-srt-path'),
+  ensureModel: jest.fn(async () => '/mock/model'),
   inspect: jest.fn(async () => ({ binaryPresent: true, modelPresent: true })),
   getBinaryPath: () => '/mock/whisper-cli'
 }));
@@ -96,8 +97,11 @@ const {
   findInflightJob,
   getJob,
   getHealthSnapshot,
+  prepareCaptionModel,
   _resetStateForTests,
   FeatureDisabledError,
+  ModelLanguageError,
+  ModelUnavailableError,
   TargetExistsError,
   NoCaptionAudioError
 } = await import('../../../components/caption-generator/entry-points/caption-controller.mjs');
@@ -129,6 +133,7 @@ describe('enqueueCaptionJob', () => {
     mockGetConfig.mockResolvedValue({
       enabled: true,
       languages: ['en'],
+      unsupportedLanguages: [],
       model: 'base.en',
       threads: 4
     });
@@ -318,5 +323,120 @@ describe('enqueueCaptionJob', () => {
     const snapshot = await getHealthSnapshot();
     expect(snapshot.queue.lastFailureReason).toBe('ffmpeg exited with code 1');
     expect(snapshot.status).toBe('degraded');
+  });
+});
+
+describe('the chosen caption model', () => {
+  const present = { binaryPresent: true, modelPresent: true, modelDownloading: false, modelDownloadError: null };
+  const missing = { ...present, modelPresent: false };
+  const settings = (overrides = {}) => ({
+    enabled: true,
+    languages: ['en'],
+    unsupportedLanguages: [],
+    model: 'small.en',
+    threads: 4,
+    ...overrides
+  });
+  const request = { mediaType: 'movie', mediaTitle: 'Test Movie', language: 'en' };
+
+  beforeEach(() => {
+    _resetStateForTests();
+    queuedFn = null;
+    mockGetConfig.mockReset().mockResolvedValue(settings());
+    mockIsLangEnabled.mockReset().mockResolvedValue(true);
+    mockGetAudioTracks.mockReset().mockResolvedValue([audioTrack(1, 'eng', { isDefault: true })]);
+    whisper.inspect.mockReset().mockResolvedValue(present);
+    whisper.ensureModel.mockReset().mockResolvedValue('/mock/model');
+  });
+
+  it('refuses a language the model does not know, and names the model', async () => {
+    mockGetConfig.mockResolvedValue(settings({ unsupportedLanguages: ['es'] }));
+
+    const refusal = enqueueCaptionJob({ ...request, language: 'es' });
+    await expect(refusal).rejects.toBeInstanceOf(ModelLanguageError);
+    await expect(refusal).rejects.toThrow('"small.en" only knows English');
+    expect(queuedFn).toBeNull();
+  });
+
+  it('refuses a model name that could leave the models folder, without looking for its file', async () => {
+    mockGetConfig.mockResolvedValue(settings({ model: '../../etc/passwd' }));
+
+    await expect(enqueueCaptionJob(request)).rejects.toBeInstanceOf(ModelUnavailableError);
+    const snapshot = await getHealthSnapshot();
+    expect(snapshot).toMatchObject({
+      status: 'unavailable',
+      statusReason: '"../../etc/passwd" is not a Whisper model name'
+    });
+    expect(whisper.inspect.mock.calls.flat()).not.toContain('../../etc/passwd');
+  });
+
+  it('reports every model with what a picker needs to show', async () => {
+    whisper.inspect.mockImplementation(async (name) => (name === 'small.en' ? present : missing));
+
+    const { status, models } = await getHealthSnapshot();
+
+    expect(status).toBe('ready');
+    expect(models.map(({ name, multilingual, installed }) => ({ name, multilingual, installed }))).toEqual([
+      { name: 'base.en', multilingual: false, installed: false },
+      { name: 'small.en', multilingual: false, installed: true },
+      { name: 'large-v3-turbo-q5_0', multilingual: true, installed: false }
+    ]);
+    for (const model of models) {
+      expect(model.downloadBytes).toBeGreaterThan(0);
+      expect(model.memoryBytes).toBeGreaterThan(0);
+      expect(model.problem).toBeNull();
+    }
+  });
+
+  it('keeps a model that was set by hand in the list', async () => {
+    mockGetConfig.mockResolvedValue(settings({ model: 'medium.en' }));
+    const { models } = await getHealthSnapshot();
+    expect(models.at(-1)).toMatchObject({ name: 'medium.en', multilingual: false, memoryBytes: null });
+  });
+
+  it('says a missing model is on its way, and then why it did not come', async () => {
+    whisper.inspect.mockResolvedValue({ ...missing, modelDownloading: true });
+    expect((await getHealthSnapshot()).status).toBe('preparing');
+
+    whisper.inspect.mockResolvedValue({ ...missing, modelDownloadError: 'HTTP 503' });
+    expect(await getHealthSnapshot()).toMatchObject({ status: 'unavailable', statusReason: 'HTTP 503' });
+  });
+
+  describe('prepareCaptionModel', () => {
+    it('downloads the configured model when it is missing', async () => {
+      whisper.inspect.mockResolvedValue(missing);
+      await prepareCaptionModel();
+      expect(whisper.ensureModel).toHaveBeenCalledWith('small.en');
+    });
+
+    it.each([
+      ['captions are off', settings({ enabled: false }), missing],
+      ['the model is there', settings(), present],
+      ['it is being downloaded', settings(), { ...missing, modelDownloading: true }],
+      ['whisper-cli is not installed', settings(), { ...missing, binaryPresent: false }],
+      ['the name is no model name', settings({ model: 'a/b' }), missing]
+    ])('downloads nothing when %s', async (_why, config, state) => {
+      mockGetConfig.mockResolvedValue(config);
+      whisper.inspect.mockResolvedValue(state);
+      await prepareCaptionModel();
+      expect(whisper.ensureModel).not.toHaveBeenCalled();
+    });
+
+    it('waits ten minutes after a failure, but tries another choice at once', async () => {
+      const minute = 60_000;
+      whisper.inspect.mockResolvedValue(missing);
+      whisper.ensureModel.mockRejectedValue(new Error('HTTP 503'));
+
+      await expect(prepareCaptionModel(0)).rejects.toThrow('HTTP 503');
+      await prepareCaptionModel(9 * minute);
+      expect(whisper.ensureModel).toHaveBeenCalledTimes(1);
+
+      mockGetConfig.mockResolvedValue(settings({ model: 'base.en' }));
+      await expect(prepareCaptionModel(9 * minute)).rejects.toThrow('HTTP 503');
+      expect(whisper.ensureModel).toHaveBeenLastCalledWith('base.en');
+
+      await expect(prepareCaptionModel(19 * minute)).rejects.toThrow('HTTP 503');
+      expect(whisper.ensureModel).toHaveBeenCalledTimes(3);
+    });
   });
 });

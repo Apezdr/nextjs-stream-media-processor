@@ -5,10 +5,13 @@ export {
   getJob,
   sweepOrphanTempFiles,
   getHealthSnapshot,
+  prepareCaptionModel,
   auditAutoCaptions,
   CaptionAuditInputError,
   FeatureDisabledError,
   LanguageNotAllowedError,
+  ModelLanguageError,
+  ModelUnavailableError,
   TargetExistsError,
   NoCaptionAudioError
 } from './entry-points/caption-controller.mjs';

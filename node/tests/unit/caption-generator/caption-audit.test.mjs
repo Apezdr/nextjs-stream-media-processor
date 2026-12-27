@@ -125,7 +125,7 @@ beforeEach(async () => {
   _resetStateForTests();
   mockGetConfig.mockReset();
   mockIsLangEnabled.mockReset();
-  mockGetConfig.mockResolvedValue({ enabled: true, languages: ['en'], model: 'base.en', threads: 4 });
+  mockGetConfig.mockResolvedValue({ enabled: true, languages: ['en'], unsupportedLanguages: [], model: 'base.en', threads: 4 });
   mockIsLangEnabled.mockResolvedValue(true);
 });
 

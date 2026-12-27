@@ -9,6 +9,15 @@ import { resolveTarget } from '../domain/target-resolver.mjs';
 import { extractAudio } from '../domain/audio-extractor.mjs';
 import { selectCaptionAudioTrack, NoCaptionAudioError } from '../domain/audio-track.mjs';
 import { listAutoCaptions, decideAutoCaption } from '../domain/caption-audit.mjs';
+import {
+  gpuBackend,
+  isEnglishOnlyModel,
+  isModelName,
+  memoryLimitBytes,
+  modelProblem,
+  modelWarning,
+  selectableModels
+} from '../domain/caption-models.mjs';
 import { postProcessSrt } from '../domain/srt-postprocess.mjs';
 import { getVideoDuration, getAudioTracks } from '../../../ffmpeg/ffprobe.mjs';
 import * as whisper from '../../../lib/whisper.mjs';
@@ -54,6 +63,15 @@ export class LanguageNotAllowedError extends Error {
     super(`Language "${langCode}" not in app_config.autoCaptions.languages`);
     this.code = 'LANGUAGE_NOT_ALLOWED';
   }
+}
+export class ModelLanguageError extends Error {
+  constructor(modelName, langCode) {
+    super(`The caption model "${modelName}" only knows English, so it can't write captions in "${langCode}"`);
+    this.code = 'LANGUAGE_NOT_SUPPORTED_BY_MODEL';
+  }
+}
+export class ModelUnavailableError extends Error {
+  constructor(reason) { super(reason); this.code = 'MODEL_UNAVAILABLE'; }
 }
 export class TargetExistsError extends Error {
   constructor(path) {
@@ -197,7 +215,16 @@ export async function enqueueCaptionJob(req) {
     throw new FeatureDisabledError('Auto-captions are disabled in app_config.settings');
   }
 
+  // Before the languages: a server that cannot run the model has none.
+  const problem = modelProblem(config.model);
+  if (problem) {
+    throw new ModelUnavailableError(problem);
+  }
+
   const langCode = req.language;
+  if (config.unsupportedLanguages.includes(langCode)) {
+    throw new ModelLanguageError(config.model, langCode);
+  }
   if (!(await isLanguageEnabled(langCode))) {
     throw new LanguageNotAllowedError(langCode);
   }
@@ -516,6 +543,7 @@ export function _resetStateForTests() {
   health.lastSuccessAt = null;
   health.lastFailureAt = null;
   health.lastFailureReason = null;
+  modelRetryAt = { model: null, at: 0 };
 }
 
 /**
@@ -546,6 +574,74 @@ export async function sweepOrphanTempFiles() {
   }
 }
 
+/** How long after a failed download the configured model is tried again. */
+const MODEL_RETRY_MS = 10 * 60 * 1000;
+let modelRetryAt = { model: null, at: 0 };
+
+/**
+ * Download the configured model before anyone asks for a caption, so a model
+ * the admin just chose, or one lost with the old container, does not make the
+ * first viewer wait. Runs every minute; does nothing while captions are off,
+ * the model is there, or this server cannot run it.
+ */
+export async function prepareCaptionModel(now = Date.now()) {
+  const config = await getAutoCaptionsConfig();
+  if (!config.enabled || modelProblem(config.model)) return;
+  if (modelRetryAt.model === config.model && now < modelRetryAt.at) return;
+
+  const { binaryPresent, modelPresent, modelDownloading } = await whisper.inspect(config.model);
+  if (!binaryPresent || modelPresent || modelDownloading) return;
+
+  try {
+    await whisper.ensureModel(config.model);
+  } catch (err) {
+    modelRetryAt = { model: config.model, at: now + MODEL_RETRY_MS };
+    throw err;
+  }
+}
+
+/** What the settings page shows of each model it can offer on this server. */
+async function describeModels(configuredModel) {
+  return Promise.all(selectableModels(configuredModel).map(async ({ slowWithoutGpu, ...model }) => {
+    const { modelPresent, modelDownloading } = await whisper.inspect(model.name);
+    return {
+      ...model,
+      multilingual: !isEnglishOnlyModel(model.name),
+      installed: modelPresent,
+      downloading: modelDownloading,
+      problem: modelProblem(model.name),
+      warning: modelWarning({ slowWithoutGpu })
+    };
+  }));
+}
+
+/**
+ * The state of the caption engine, and in words why it is not ready:
+ * - disabled: captions are off, or the settings could not be read
+ * - unavailable: this server cannot make captions as configured
+ * - preparing: the model is not on disk yet, and is downloaded without asking
+ * - degraded: the last job failed
+ * - ready
+ */
+function describeStatus(config, engine) {
+  if (!config) return { status: 'disabled', statusReason: 'The caption settings could not be read' };
+  if (!config.enabled) return { status: 'disabled', statusReason: null };
+
+  const problem = modelProblem(config.model);
+  if (problem) return { status: 'unavailable', statusReason: problem };
+  if (!engine.binaryPresent) return { status: 'unavailable', statusReason: 'whisper-cli is not installed' };
+  if (!engine.modelPresent) {
+    if (engine.modelDownloadError && !engine.modelDownloading) {
+      return { status: 'unavailable', statusReason: engine.modelDownloadError };
+    }
+    return { status: 'preparing', statusReason: 'The model is being downloaded' };
+  }
+  if (health.lastFailureAt && (!health.lastSuccessAt || health.lastFailureAt > health.lastSuccessAt)) {
+    return { status: 'degraded', statusReason: health.lastFailureReason };
+  }
+  return { status: 'ready', statusReason: null };
+}
+
 /**
  * Build the health response payload for GET /api/captions/health.
  */
@@ -555,28 +651,19 @@ export async function getHealthSnapshot() {
     return null;
   });
 
-  const engine = config
+  // A name that is no model name must not be made into a path.
+  const engine = config && isModelName(config.model)
     ? await whisper.inspect(config.model)
-    : { binary: whisper.getBinaryPath(), binaryPresent: false, model: null, modelPath: null, modelPresent: false, modelSizeBytes: 0 };
+    : { binary: whisper.getBinaryPath(), binaryPresent: false, model: config?.model ?? null, modelPath: null, modelPresent: false, modelSizeBytes: 0 };
   // Reported by the Dockerfile at build time. "none" for CPU builds; "vulkan"
   // / "cuda" for GPU builds. Always present as a string so the frontend can
   // display it without conditional logic.
-  engine.gpuBackend = process.env.WHISPER_GPU_BACKEND || 'none';
+  engine.gpuBackend = gpuBackend();
+  engine.memoryLimitBytes = memoryLimitBytes();
 
   const taskStatus = getTaskStatus();
   const queued = taskStatus.queueSizes[TaskType.CAPTION_GENERATE] || 0;
   const active = taskStatus.activeTasks.filter(t => t.type === TaskType.CAPTION_GENERATE).length;
-
-  let status;
-  if (!config || !config.enabled) {
-    status = 'disabled';
-  } else if (!engine.binaryPresent || !engine.modelPresent) {
-    status = 'unavailable';
-  } else if (health.lastFailureAt && (!health.lastSuccessAt || health.lastFailureAt > health.lastSuccessAt)) {
-    status = 'degraded';
-  } else {
-    status = 'ready';
-  }
 
   const activeJobs = [...jobs.values()]
     .filter(j => j.status === 'running' || j.status === 'queued')
@@ -589,10 +676,12 @@ export async function getHealthSnapshot() {
     }));
 
   return {
-    status,
+    ...describeStatus(config, engine),
     enabled: !!(config && config.enabled),
     engine,
+    models: await describeModels(config?.model),
     languages: config ? config.languages : [],
+    unsupportedLanguages: config ? config.unsupportedLanguages : [],
     queue: {
       active,
       queued,
