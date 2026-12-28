@@ -22,7 +22,7 @@ export const LOG_AREAS = [
     id: 'metadata',
     label: 'Metadata & images',
     categories: [
-      'metadata-generator', 'DownloadTMDBImages', 'image-downloader', 'tmdb-api', 'tmdb-config', 'tmdb-utils',
+      'metadata-generator', 'show-details-refresh', 'DownloadTMDBImages', 'image-downloader', 'tmdb-api', 'tmdb-config', 'tmdb-utils',
       'tmdb-blurhash', 'tmdb-blurhash-cache', 'backdrop-focal', 'blurhash-native', 'blurhash-pool',
       'blurhash-worker', 'metadataHashes', 'metadataHashesRoutes', 'metadataUrlHash',
       'python:GeneratePosterCollage',

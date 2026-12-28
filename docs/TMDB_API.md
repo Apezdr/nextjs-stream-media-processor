@@ -468,6 +468,7 @@ const useTMDBSearch = (query, type = 'movie') => {
 ### Automatic Cache Management
 
 - **TTL**: 60 days default (configurable per request)
+- **Show details**: a library show's own details are asked for again after 24 hours, with the stored ETag (`maxAgeHours`)
 - **Cleanup**: 10% chance of automatic cleanup on each request
 - **Storage**: SQLite database in `node/db/media.db`
 - **Indexing**: Optimized indexes for fast lookups and TTL cleanup

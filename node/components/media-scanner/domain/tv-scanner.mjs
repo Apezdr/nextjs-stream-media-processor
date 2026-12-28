@@ -39,12 +39,16 @@ import {
   recordEpisodeAttempt,
   clearEpisodeRetry,
   clearEpisodeRetryForShow,
+  getShowDetailsChecks,
+  recordShowDetailsCheck,
+  clearShowDetailsCheck,
   recordMediaIdentity,
   createIdentityClaims
 } from '../data-access/scanner-repository.mjs';
 import { deleteHashesForMedia, generateTVShowHashes } from '../../../sqlite/metadataHashes.mjs';
 import { getTVShowByName } from '../../../sqliteDatabase.mjs';
 import { refreshMissingEpisodes, isFrozenReason } from '../../../lib/metadataGenerator.mjs';
+import { refreshShowDetails } from '../../../lib/showDetailsRefresh.mjs';
 import { loadTmdbConfig, getTmdbConfigFilePath, isUpdateAllowed, hasMetadataOverrideKey } from '../../../utils/tmdbConfig.mjs';
 import { resolveCooldownAction } from './cooldown-policy.mjs';
 import { detectBackdropFocal } from '../../../utils/backdropFocalDetector.mjs';
@@ -78,6 +82,11 @@ const TV_DIR_HASH_MAX_DEPTH = (() => {
   if (Number.isNaN(raw)) return 2;
   return Math.max(0, Math.min(5, raw));
 })();
+
+// How many shows one scan may ask TMDB about with nothing on disk calling for
+// it (refreshDetailsIfDue). Each is due once a day and a scan runs every few
+// minutes, so a small number gets through a library and no scan waits on many.
+const DETAILS_REFRESHES_PER_SCAN = 5;
 
 /**
  * Process show assets (poster, logo, backdrop)
@@ -778,6 +787,11 @@ export async function scanTVShows(db, dirPath, prefixPath, basePath, langMap, is
   // throws.
   await recordUnseenEpisodeGapsOnce({ tvDir: dirPath, publishedOf: publishedEpisodeVideos });
 
+  // When TMDB was last asked about each show's details, and how many more
+  // shows this scan may ask about.
+  const detailsChecks = await getShowDetailsChecks();
+  let detailsRefreshesLeft = DETAILS_REFRESHES_PER_SCAN;
+
   // Bounded concurrency for season processing (moderate load — not unbounded)
   const seasonLimit = pLimit(3);
 
@@ -985,7 +999,29 @@ export async function scanTVShows(db, dirPath, prefixPath, basePath, langMap, is
       // aren't due for a metadata-cooldown retry. Equivalent to the old
       // unconditional hash-skip, just applied AFTER the gate so the
       // image-only retry path isn't suppressed when the dir is unchanged.
+      let detailsRefresh = null;
       if (!runDownloadTmdbImagesFlag && !needPayloadRefresh && !needCreditsReread) {
+        // Nothing on disk says so, but TMDB may know more about this show than
+        // it did. The first failure ends it for this scan: with TMDB down every
+        // show would wait out its retries in turn. A metadata.json that is
+        // missing, or older than tmdb.config, is the gate's above: writing it
+        // here would hide a config edit whose full refresh is still to come.
+        if (detailsRefreshesLeft > 0 && !missingMetadata) {
+          detailsRefresh = await refreshDetailsIfDue({
+            showName, showPath, tmdbConfig, now,
+            metadata: metadataResult.metadata,
+            check: detailsChecks.get(showName),
+          });
+          if (detailsRefresh?.attempted) {
+            detailsRefreshesLeft = detailsRefresh.answered ? detailsRefreshesLeft - 1 : 0;
+          }
+          if (detailsRefresh?.changed) {
+            metadataResult = await processShowMetadata({
+              showPath, showName, encodedShowName, prefixPath, tmdbConfigLastModified, refreshAllowed: updateAllowed,
+            });
+          }
+        }
+
         // Thin episodes on an otherwise-stable show still need re-checking — the
         // full-process path only runs the backfill when the show is reprocessed for
         // some other reason, which is exactly when it's least needed. Run it here
@@ -1007,31 +1043,33 @@ export async function scanTVShows(db, dirPath, prefixPath, basePath, langMap, is
           logger.warn(`Episode backfill (fast-skip) failed for ${showName}: ${err.message}`);
         }
 
-        if (!backfillWrote) {
+        if (!backfillWrote && !detailsRefresh?.changed) {
           // Nothing rewritten → genuine fast-skip.
           logger.debug(`No changes detected in ${showName}, skipping processing.`);
           continue;
         }
 
-        // The backfill rewrote >=1 episode file. Fall through to the normal
-        // season-rebuild + saveTVShow + generateTVShowHashes below so the new
-        // episode metadata + hash land THIS pass — the frontend then picks it up on
-        // the next sync instead of waiting for a later scan to notice the changed
-        // files via dirHashChanged. The TMDB image-download block is skipped (its
+        // The backfill rewrote >=1 episode file, or the show's metadata.json was
+        // refreshed. Fall through to the normal season-rebuild + saveTVShow +
+        // generateTVShowHashes below so the new metadata + hash land THIS pass —
+        // the frontend then picks it up on the next sync instead of waiting for a
+        // later scan to notice the changed files via dirHashChanged. The TMDB image-download block is skipped (its
         // flag is still false); only the cheap rebuild + rehash runs. Fires only
         // when a fill-in actually landed (rare), so the extra work is bounded.
-        logger.info(`scanner: backfill updated ${showName}, reprocessing inline to refresh hashes`, {
-          'media.name': showName, 'media.type': 'tv', 'episodes.written': backfillWrote,
+        logger.info(`scanner: TMDB metadata updated for ${showName}, reprocessing inline to refresh hashes`, {
+          'media.name': showName, 'media.type': 'tv',
+          'episodes.written': backfillWrote, 'details.refreshed': Boolean(detailsRefresh?.changed),
         });
       }
       reprocessed++;
 
       // Raw pre-override TMDB payload (G-5), carried opaquely from the
-      // generator's result to saveTVShow. Stays null when no download ran or
-      // when the generator performed no genuine show-level fetch (frozen /
-      // already-fresh / error) — the upsert's COALESCE then carries the
-      // previously stored value forward instead of nulling it.
-      let pristineMetadata = null;
+      // generator's result (or the details refresh above) to saveTVShow. Stays
+      // null when no download ran or when the generator performed no genuine
+      // show-level fetch (frozen / already-fresh / error) — the upsert's
+      // COALESCE then carries the previously stored value forward instead of
+      // nulling it.
+      let pristineMetadata = detailsRefresh?.pristineMetadata ?? null;
 
       // Per-kind image source-URL provenance updates (I-3), carried opaquely
       // from the generator's result to saveTVShow. Null (whole object or per
@@ -1375,13 +1413,15 @@ export async function scanTVShows(db, dirPath, prefixPath, basePath, langMap, is
 
     // Remove TV shows from the database that no longer exist in the file
     // system. Cascade (R-4 + F-3, Branch 5): clear the show's cooldown row,
-    // its per-episode backfill rows, and its stored metadata hashes too — a
-    // same-named show re-added later must start clean, not inherit its
-    // predecessor's retry history or serve its frozen hash.
+    // its per-episode backfill rows, the record of when TMDB was last asked
+    // about it, and its stored metadata hashes too — a same-named show
+    // re-added later must start clean, not inherit its predecessor's retry
+    // history or serve its frozen hash.
     for (const showName of existingShowNames) {
       await removeTVShow(showName);
       await clearMissingMediaData(showName);
       await clearEpisodeRetryForShow(showName);
+      await clearShowDetailsCheck(showName);
       await deleteHashesForMedia(db, 'tv', showName);
     }
   } catch (error) {
@@ -1390,6 +1430,25 @@ export async function scanTVShows(db, dirPath, prefixPath, basePath, langMap, is
   }
 
   return { titles: total, reprocessed, error: failure };
+}
+
+/**
+ * Bring one show's details up to date when that is due, and record the attempt.
+ * What "due" means, and all reading of the details, is refreshShowDetails'; it
+ * also holds the `update_metadata` freeze.
+ *
+ * @returns {Promise<Object|null>} refreshShowDetails' outcome, or null when the
+ *   check itself broke: that costs this show its check, never the scan.
+ */
+async function refreshDetailsIfDue({ showName, ...opts }) {
+  try {
+    const outcome = await refreshShowDetails({ showName, ...opts });
+    if (outcome.attempted) await recordShowDetailsCheck(showName, outcome);
+    return outcome;
+  } catch (err) {
+    logger.warn(`Show details check failed for ${showName}: ${err.message}`);
+    return null;
+  }
 }
 
 // ── Air-date-aware episode-metadata backfill ──────────────────────────────────

@@ -75,6 +75,30 @@ describe('setTmdbCache / getTmdbCache etag round-trip (T-1)', () => {
   });
 });
 
+describe('storedAt: when TMDB last gave or confirmed a reply', () => {
+  it('moves when the row is stored again, though cachedAt stays at the first store', async () => {
+    await sqliteDb.setTmdbCache('/tv/44', {}, { id: 44 }, 1440, null, 'W/"same"');
+    const lastMonth = new Date(Date.now() - 30 * 86400_000).toISOString();
+    await db.run(
+      `UPDATE tmdb_cache SET created_at = ?, last_accessed = ? WHERE endpoint = '/tv/44'`,
+      [lastMonth, lastMonth]
+    );
+    expect((await sqliteDb.getTmdbCache('/tv/44', {})).storedAt).toBe(lastMonth);
+
+    const before = Date.now();
+    await sqliteDb.setTmdbCache('/tv/44', {}, { id: 44 }, 1440, null, 'W/"same"');
+
+    const cached = await sqliteDb.getTmdbCache('/tv/44', {});
+    expect(Date.parse(cached.storedAt)).toBeGreaterThanOrEqual(before);
+    expect(cached.cachedAt).toBe(lastMonth);
+  });
+
+  it('is not moved by a read', async () => {
+    const { storedAt } = await sqliteDb.getTmdbCache('/tv/44', {});
+    expect((await sqliteDb.getTmdbCache('/tv/44', {})).storedAt).toBe(storedAt);
+  });
+});
+
 describe('getTmdbCacheEntryAnyAge (T-1 revalidation lookup)', () => {
   it('returns an expired row — with its etag — that getTmdbCache hides', async () => {
     // Insert a row that is already expired.

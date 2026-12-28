@@ -22,6 +22,7 @@ import {
   getFileAgeDays
 } from '../utils/fileUtils.mjs';
 import { getLastModifiedTime } from '../utils/utils.mjs';
+import { SHOW_DETAILS_MAX_AGE_HOURS } from './showDetailsRefresh.mjs';
 import {
   downloadMediaImages,
   downloadSeasonPoster,
@@ -673,12 +674,18 @@ export class MetadataGenerator {
           ? await getLastModifiedTime(configPath)
           : null;
 
+        // A stored reply lives 60 days, and a show's cast and air dates move
+        // week to week while it runs: without a limit the refetch a new episode
+        // sets off would write the old reply back. A forceRefresh takes no
+        // stored reply at all.
+        const freshness = { maxAgeHours: this.config.forceRefresh ? 0 : SHOW_DETAILS_MAX_AGE_HOURS };
+
         if (tmdbConfig.tmdb_id) {
           // Use existing TMDB ID
-          tmdbData = await fetchComprehensiveMediaDetails(showName, 'tv', tmdbConfig.tmdb_id, false);
+          tmdbData = await fetchComprehensiveMediaDetails(showName, 'tv', tmdbConfig.tmdb_id, false, freshness);
         } else {
           // Search for TMDB ID
-          tmdbData = await fetchComprehensiveMediaDetails(showName, 'tv', null, false);
+          tmdbData = await fetchComprehensiveMediaDetails(showName, 'tv', null, false, freshness);
 
           // Update config with found TMDB ID. Stamped `auto`: a search result
           // is the one kind of pin an identity provider may later correct.

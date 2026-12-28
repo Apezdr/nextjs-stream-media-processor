@@ -15,6 +15,9 @@ import {
   recordEpisodeMetadataAttempt,
   clearEpisodeMetadataMissing,
   clearEpisodeMetadataMissingForShow,
+  getShowDetailsCheckRows,
+  recordShowDetailsCheckRow,
+  deleteShowDetailsCheckRow,
   getLibraryState,
   setLibraryState,
   releaseDatabase
@@ -453,6 +456,29 @@ export async function clearEpisodeRetry(showName, seasonNumber, episodeNumber) {
  */
 export async function clearEpisodeRetryForShow(showName) {
   await clearEpisodeMetadataMissingForShow(showName);
+}
+
+/**
+ * When TMDB was last asked about each show's details (lib/showDetailsRefresh.mjs).
+ *
+ * @returns {Promise<Map<string, {lastAttempt: string|null, checkedAt: string|null}>>}
+ */
+export async function getShowDetailsChecks() {
+  return new Map((await getShowDetailsCheckRows()).map(({ showName, ...check }) => [showName, check]));
+}
+
+/**
+ * Record an attempt to refresh a show's details, and whether TMDB answered.
+ */
+export async function recordShowDetailsCheck(showName, { answered }) {
+  await recordShowDetailsCheckRow(showName, { answered });
+}
+
+/**
+ * Forget a show that left the filesystem (removal cascade). Idempotent.
+ */
+export async function clearShowDetailsCheck(showName) {
+  await deleteShowDetailsCheckRow(showName);
 }
 
 /**
