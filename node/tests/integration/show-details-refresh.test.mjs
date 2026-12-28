@@ -63,7 +63,10 @@ jest.unstable_mockModule('../../lib/metadataGenerator.mjs', () => ({
   MetadataGenerator: class {},
 }));
 const fetchComprehensiveMediaDetails = jest.fn();
-jest.unstable_mockModule('../../utils/tmdb.mjs', () => ({ fetchComprehensiveMediaDetails }));
+const getSeasonDetails = jest.fn();
+jest.unstable_mockModule('../../utils/tmdb.mjs', () => ({
+  fetchComprehensiveMediaDetails, getSeasonDetails, getEpisodeDetails: jest.fn(),
+}));
 
 const { scanTVShows } = await import('../../components/media-scanner/domain/tv-scanner.mjs');
 const repo = await import('../../components/media-scanner/data-access/scanner-repository.mjs');
@@ -109,6 +112,8 @@ beforeEach(async () => {
   await fs.mkdir(TV, { recursive: true });
   await scan(); // clears the previous test's shows out of the database
   generator.mockClear();
+  // The seasons are season-details-refresh.test.mjs': here TMDB lists nothing.
+  getSeasonDetails.mockReset().mockResolvedValue({ episodes: [] });
   // TMDB's answer unless a test says otherwise: what is already stored.
   fetchComprehensiveMediaDetails.mockReset()
     .mockImplementation(async (name) => detailsOf(name, { last_updated: new Date().toISOString(), popularity: 5 }));

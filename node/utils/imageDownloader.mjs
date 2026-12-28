@@ -5,7 +5,7 @@ import path from 'path';
 import axios from 'axios';
 import pLimit from 'p-limit';
 import { createCategoryLogger } from '../lib/logger.mjs';
-import { extractFileExtension, touchFile, pathExists, getFileAgeDays } from './fileUtils.mjs';
+import { extractFileExtension, touchFile, pathExists, getFileAgeDays, getEpisodeThumbnailPath } from './fileUtils.mjs';
 import { generateBlurhash } from './blurhashNative.mjs';
 import { withApiRequestSpan, recordImageOutcome } from '../lib/apiTracer.mjs';
 import { getConvention, kindHasBlurhash, resolveEffectiveImageUrl } from '../components/media-scanner/domain/image-conventions.mjs';
@@ -15,7 +15,6 @@ const logger = createCategoryLogger('image-downloader');
 
 // Configurable refresh intervals from environment variables
 const season_poster_refresh_days = parseInt(process.env.SEASON_POSTER_REFRESH_DAYS) || 1;
-const episode_thumbnail_refresh_days = parseInt(process.env.EPISODE_THUMBNAIL_REFRESH_DAYS) || 3;
 
 const IMAGE_DOWNLOAD_MAX_RETRIES = parseInt(process.env.TMDB_IMAGE_MAX_RETRIES) || 5;
 const IMAGE_DOWNLOAD_CONCURRENCY = parseInt(process.env.TMDB_IMAGE_CONCURRENCY) || 5;
@@ -541,8 +540,7 @@ export async function downloadEpisodeThumbnail(thumbnailUrl, seasonDir, episodeN
     mediaType = 'tv'
   } = options;
 
-  const fileName = `${episodeNumber.toString().padStart(2, '0')} - Thumbnail.jpg`;
-  const destPath = path.join(seasonDir, fileName);
+  const destPath = getEpisodeThumbnailPath(seasonDir, episodeNumber);
   const logMeta = {
     'image.type': 'episode-thumbnail',
     'image.dest': destPath,
@@ -552,14 +550,11 @@ export async function downloadEpisodeThumbnail(thumbnailUrl, seasonDir, episodeN
   };
 
   try {
-    // Check if refresh is needed (configurable refresh interval)
+    // A picture on disk is kept, also when TMDB has since chosen another.
     if (!forceDownload && await pathExists(destPath)) {
-      const daysSinceModified = await getFileAgeDays(destPath);
-      if (daysSinceModified !== null && daysSinceModified < episode_thumbnail_refresh_days) {
-        logger.debug(`Episode thumbnail is recent, skipping download: ${destPath}`, logMeta);
-        recordImageOutcome({ imageType: 'episode-thumbnail', outcome: 'cache-hit-fresh', mediaType });
-        return { success: true, path: destPath, skipped: true, outcome: 'cache-hit-fresh' };
-      }
+      logger.debug(`Episode thumbnail exists, skipping download: ${destPath}`, logMeta);
+      recordImageOutcome({ imageType: 'episode-thumbnail', outcome: 'cache-hit', mediaType });
+      return { success: true, path: destPath, skipped: true, outcome: 'cache-hit' };
     }
 
     if (!thumbnailUrl) {

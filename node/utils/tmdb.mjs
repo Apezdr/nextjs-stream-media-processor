@@ -866,6 +866,17 @@ export const getMediaRating = async (type, id, { maxAgeHours = null } = {}) => {
 };
 
 /**
+ * Get one season of a show. Its `episodes` carry each episode's details in full
+ * (guest stars, crew, still), the same as the episode's own page.
+ * @param {string|number} showId - TMDB show ID
+ * @param {string|number} season - Season number
+ * @param {{maxAgeHours?: number|null}} opts - See makeTmdbRequest
+ * @returns {Promise<Object>} Season details
+ */
+export const getSeasonDetails = (showId, season, { maxAgeHours = null } = {}) =>
+  requestDetails(`/tv/${showId}/season/${season}`, { maxAgeHours });
+
+/**
  * Get TV episode details
  * @param {string|number} showId - TMDB show ID
  * @param {string|number} season - Season number

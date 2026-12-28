@@ -9,9 +9,8 @@
 // season's guest stars for weeks. So a show that is running, or has not been
 // looked at since well after its last episode, is asked about once a day.
 //
-// Show-level details only. Seasons, episodes and art stay with the generator:
-// its pass rewrites every episode file older than four days whether or not
-// anything changed, which is no use to a show whose cast grew.
+// Show-level details only. Episodes are seasonDetailsRefresh.mjs', and art stays
+// with the generator.
 //
 // Same split as refreshMissingEpisodes: the scanner carries the bookkeeping
 // (show_details_checks) and never reads the details; every decision about
@@ -38,10 +37,18 @@ const HOUR_MS = 3600_000;
 const OVER = new Set(['Ended', 'Canceled']);
 
 /** A date as milliseconds, or -Infinity when there is none that parses. */
-const timeOf = (date) => {
+export const timeOf = (date) => {
   const time = Date.parse(date ?? '');
   return Number.isNaN(time) ? -Infinity : time;
 };
+
+/**
+ * Whether a show was over, and long enough for TMDB to be done with it, at the
+ * given time (milliseconds). One that is over with no date to count from is:
+ * nothing says when to stop asking.
+ */
+export const isSettled = (details, at) =>
+  OVER.has(details.status) && at >= timeOf(details.last_air_date) + SETTLED_AFTER_DAYS * 24 * HOUR_MS;
 
 /**
  * Is it time to ask TMDB about this show again?
@@ -64,18 +71,16 @@ export function isShowDetailsRefreshDue({ details, check = null, now }) {
   const lastLooked = Math.max(timeOf(check?.checkedAt), timeOf(details.last_updated));
   if (lastLooked > cutoff) return false;
 
-  if (!OVER.has(details.status)) return true;
-
-  // Over, with no date to count from: nothing says when to stop asking.
-  const lastAired = timeOf(details.last_air_date);
-  if (lastAired === -Infinity) return false;
-  return lastLooked < lastAired + SETTLED_AFTER_DAYS * 24 * HOUR_MS;
+  return !isSettled(details, lastLooked);
 }
 
 // Figures TMDB moves every day for every title. They are stored with whatever
 // else changed, but are no reason to rewrite the file: that moves the URL hash,
-// and the frontend then stores the whole document again.
-const DRIFTING_FIELDS = new Set(['popularity', 'vote_average', 'vote_count', 'last_updated']);
+// and the frontend then stores the whole document again. `order` is a person's
+// number in the billing of the whole show: one guest star added renumbers
+// everyone after them. The lists come in that order, and a changed sequence is
+// still a difference.
+const DRIFTING_FIELDS = new Set(['popularity', 'vote_average', 'vote_count', 'order', 'last_updated']);
 
 /** The details as comparable text: keys sorted, drifting and `_cached`-style fields left out. */
 const comparable = (details) =>
@@ -87,6 +92,9 @@ const comparable = (details) =>
         .sort(([a], [b]) => (a < b ? -1 : 1))
     );
   });
+
+/** Whether two sets of details say the same, drifting figures aside. */
+export const sameDetails = (a, b) => comparable(a) === comparable(b);
 
 const NOT_ATTEMPTED = Object.freeze({ attempted: false, answered: false, changed: false, pristineMetadata: null });
 
@@ -118,7 +126,7 @@ export async function refreshShowDetails({ showName, showPath, tmdbConfig, metad
   try {
     const fetched = await fetchComprehensiveMediaDetails(showName, 'tv', tmdbConfig.tmdb_id, false, { maxAgeHours: 0 });
     const fresh = applyMetadataOverrides(fetched, tmdbConfig);
-    if (comparable(fresh) === comparable(details)) return { ...NOT_ATTEMPTED, attempted: true, answered: true };
+    if (sameDetails(fresh, details)) return { ...NOT_ATTEMPTED, attempted: true, answered: true };
 
     await writeMetadataFile(getMetadataFilePath(showPath), fresh);
     logger.info(`Show details changed on TMDB: ${showName}`, {

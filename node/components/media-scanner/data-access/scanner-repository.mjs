@@ -18,6 +18,9 @@ import {
   getShowDetailsCheckRows,
   recordShowDetailsCheckRow,
   deleteShowDetailsCheckRow,
+  getSeasonDetailsCheckRows,
+  recordSeasonDetailsCheckRows,
+  deleteSeasonDetailsCheckRows,
   getLibraryState,
   setLibraryState,
   releaseDatabase
@@ -479,6 +482,34 @@ export async function recordShowDetailsCheck(showName, { answered }) {
  */
 export async function clearShowDetailsCheck(showName) {
   await deleteShowDetailsCheckRow(showName);
+}
+
+/**
+ * When TMDB was last asked about each show's seasons (lib/seasonDetailsRefresh.mjs).
+ *
+ * @returns {Promise<Map<string, Map<number, {lastAttempt: string|null, checkedAt: string|null}>>>}
+ */
+export async function getSeasonDetailsChecks() {
+  const byShow = new Map();
+  for (const { showName, seasonNumber, ...check } of await getSeasonDetailsCheckRows()) {
+    if (!byShow.has(showName)) byShow.set(showName, new Map());
+    byShow.get(showName).set(seasonNumber, check);
+  }
+  return byShow;
+}
+
+/**
+ * Record which of a show's seasons TMDB was asked about, and whether it answered.
+ */
+export async function recordSeasonDetailsChecks(showName, outcomes) {
+  await recordSeasonDetailsCheckRows(showName, outcomes);
+}
+
+/**
+ * Forget a departed show's seasons (removal cascade). Idempotent.
+ */
+export async function clearSeasonDetailsChecks(showName) {
+  await deleteSeasonDetailsCheckRows(showName);
 }
 
 /**

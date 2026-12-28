@@ -32,7 +32,7 @@ jest.unstable_mockModule('../../../utils/tmdb.mjs', () => ({
   TmdbNoMatchError: class TmdbNoMatchError extends Error {},
   fetchComprehensiveMediaDetails,
   getEpisodeDetails: jest.fn(),
-  makeTmdbRequest: jest.fn(),
+  getSeasonDetails: jest.fn(),
 }));
 
 // No-op downloader: if reconcile deletes the poster, nothing puts it back, so

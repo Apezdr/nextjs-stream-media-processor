@@ -2,7 +2,8 @@
  * Unit tests for Branch 3 + Branch 2 decision logic in MetadataGenerator:
  *  - reason classification on the failure path ('no-match' vs 'transient-error')
  *  - preserved freeze reasons ('updates-disabled' / 'updates-disabled-overrides-applied')
- *  - refreshMissingEpisodes surfacing `expired` for episodes past the give-up window
+ *  - refreshMissingEpisodes surfacing `expired` for episodes past the give-up window,
+ *    and fetching the missing picture of a complete one
  *  - G-3: the up-to-date branch adopts the trusted id from metadata.json
  *    instead of running an unvalidated name search
  *
@@ -28,16 +29,17 @@ class TmdbNoMatchError extends Error {
 }
 const fetchComprehensiveMediaDetails = jest.fn();
 const getEpisodeDetails = jest.fn();
+const getSeasonDetails = jest.fn();
 jest.unstable_mockModule('../../../utils/tmdb.mjs', () => ({
   TmdbNoMatchError,
   fetchComprehensiveMediaDetails,
   getEpisodeDetails,
-  makeTmdbRequest: jest.fn(),
+  getSeasonDetails,
 }));
 
 // Mock the image downloader (network + blurhash side effects).
 const downloadMediaImages = jest.fn().mockResolvedValue({});
-const downloadEpisodeThumbnail = jest.fn().mockResolvedValue({ outcome: 'downloaded' });
+const downloadEpisodeThumbnail = jest.fn().mockResolvedValue({ success: true, outcome: 'downloaded' });
 jest.unstable_mockModule('../../../utils/imageDownloader.mjs', () => ({
   downloadMediaImages,
   downloadSeasonPoster: jest.fn(),
@@ -254,7 +256,7 @@ describe('B-1: scanner-triggered fetches never request embedded blurhash', () =>
   });
 });
 
-describe('how old a stored TMDB reply a show-level fetch may use', () => {
+describe('how old a stored TMDB reply the generator may use', () => {
   it.each([
     ['a day on an ordinary refetch', false, 24],
     ['none on a forceRefresh', true, 0],
@@ -262,12 +264,14 @@ describe('how old a stored TMDB reply a show-level fetch may use', () => {
     const name = `Aging Show ${forceRefresh}`;
     await fs.mkdir(join(baseDir, 'tv', name), { recursive: true });
     await fs.writeFile(join(baseDir, 'tv', name, 'tmdb.config'), JSON.stringify({ tmdb_id: 99 }));
+    await fs.mkdir(join(baseDir, 'tv', name, 'Season 2'), { recursive: true });
     fetchComprehensiveMediaDetails.mockResolvedValue({ id: 99, name });
 
     const generator = await MetadataGenerator.create({ basePath: baseDir, forceRefresh, generateBlurhash: false });
     await generator.generateForShow(name);
 
     expect(fetchComprehensiveMediaDetails).toHaveBeenCalledWith(name, 'tv', 99, false, { maxAgeHours });
+    expect(getSeasonDetails).toHaveBeenCalledWith(99, 2, { maxAgeHours });
   });
 
   it('a show with no pinned id is held to the same limit', async () => {
@@ -299,7 +303,7 @@ describe('refreshMissingEpisodes expired signal', () => {
       { seasonNumber: 1, episodeNumber: 1, seasonPath, lastAttempt: null },
     ]);
 
-    expect(outcome).toMatchObject({ expired: true, attempted: false, written: false, resolved: false });
+    expect(outcome).toMatchObject({ expired: true, attempted: false, written: false });
     expect(outcome.airDate).toBe(daysAgo(200));
     expect(getEpisodeDetails).not.toHaveBeenCalled();
   });
@@ -322,7 +326,7 @@ describe('refreshMissingEpisodes expired signal', () => {
       { seasonNumber: 1, episodeNumber: 3, seasonPath, lastAttempt: null },
     ]);
 
-    expect(outcome).toMatchObject({ expired: false, attempted: false, written: false, resolved: false });
+    expect(outcome).toMatchObject({ expired: false, attempted: false, written: false });
   });
 
   it('a due in-window episode is still attempted (not expired)', async () => {
@@ -354,18 +358,30 @@ describe('refreshMissingEpisodes expired signal', () => {
     expect(downloadEpisodeThumbnail).toHaveBeenCalledTimes(1);
   });
 
-  it('an already-complete on-disk file reports resolved (not expired)', async () => {
-    await writeEpisode(6, {
-      name: 'Done',
-      overview: 'Complete already',
-      still_path: '/done.jpg',
-      air_date: daysAgo(200),
+  describe('an episode with complete details and no picture', () => {
+    const complete = { name: 'Done', overview: 'Complete already', still_path: '/done.jpg', air_date: daysAgo(200) };
+    const ask = (lastAttempt = null) =>
+      refreshMissingEpisodes(123, [{ seasonNumber: 1, episodeNumber: 6, seasonPath, lastAttempt }]);
+    beforeEach(() => writeEpisode(6, complete));
+
+    it('gets the picture its details name, however long ago it aired', async () => {
+      expect(await ask()).toEqual([expect.objectContaining({ attempted: true, written: true, expired: false })]);
+      expect(downloadEpisodeThumbnail).toHaveBeenCalledWith(
+        'https://image.tmdb.org/t/p/original/done.jpg', seasonPath, 6, expect.any(Object)
+      );
+      expect(getEpisodeDetails).not.toHaveBeenCalled();
     });
 
-    const [outcome] = await refreshMissingEpisodes(123, [
-      { seasonNumber: 1, episodeNumber: 6, seasonPath, lastAttempt: null },
-    ]);
+    it('is tried again only after the cooldown when the download fails', async () => {
+      downloadEpisodeThumbnail.mockResolvedValueOnce({ success: false, outcome: 'failed' });
+      expect(await ask()).toEqual([expect.objectContaining({ attempted: true, written: false })]);
 
-    expect(outcome).toMatchObject({ resolved: true, expired: false, attempted: false });
+      expect(await ask(new Date(Date.now() - 2 * DAY_MS).toISOString()))
+        .toEqual([expect.objectContaining({ attempted: false, written: false })]);
+      expect(downloadEpisodeThumbnail).toHaveBeenCalledTimes(1);
+
+      expect(await ask(new Date(Date.now() - 4 * DAY_MS).toISOString()))
+        .toEqual([expect.objectContaining({ attempted: true, written: true })]);
+    });
   });
 });

@@ -321,3 +321,13 @@ export function getSeasonDirPath(showDir, seasonNumber) {
 export function getEpisodeMetadataPath(seasonDir, episodeNumber) {
   return path.join(seasonDir, `${episodeNumber.toString().padStart(2, '0')}_metadata.json`);
 }
+
+/**
+ * Get episode picture file path
+ * @param {string} seasonDir - Season directory path
+ * @param {number} episodeNumber - Episode number
+ * @returns {string} Episode thumbnail file path
+ */
+export function getEpisodeThumbnailPath(seasonDir, episodeNumber) {
+  return path.join(seasonDir, `${episodeNumber.toString().padStart(2, '0')} - Thumbnail.jpg`);
+}

@@ -313,6 +313,17 @@ export async function initializeSchema(dbType, db) {
       );
     `);
 
+    // The same for one season's episodes (lib/seasonDetailsRefresh.mjs).
+    await db.exec(`
+      CREATE TABLE IF NOT EXISTS season_details_checks (
+        show_name TEXT,
+        season_number INTEGER,
+        last_attempt TEXT,
+        checked_at TEXT,
+        PRIMARY KEY (show_name, season_number)
+      );
+    `);
+
     // Reverse index of the .mediaid.json sidecars on the media volume.
     //
     // THIS TABLE IS A REBUILDABLE CACHE, NOT AUTHORITATIVE STATE. The durable
@@ -1890,6 +1901,59 @@ export async function deleteShowDetailsCheckRow(showName) {
   return withWriteTx("main", async (db) => {
     await withRetry(() =>
       db.run('DELETE FROM show_details_checks WHERE show_name = ?', [showName])
+    );
+  });
+}
+
+/**
+ * Every row of season_details_checks. One read serves a whole scan.
+ *
+ * @returns {Promise<Array<{showName: string, seasonNumber: number, lastAttempt: string|null, checkedAt: string|null}>>}
+ */
+export async function getSeasonDetailsCheckRows() {
+  return withDb("main", async (db) => {
+    const rows = await withRetry(() => db.all('SELECT * FROM season_details_checks'));
+    return rows.map((r) => ({
+      showName: r.show_name,
+      seasonNumber: r.season_number,
+      lastAttempt: r.last_attempt,
+      checkedAt: r.checked_at,
+    }));
+  });
+}
+
+/**
+ * Record that TMDB was asked about a show's seasons (upsert, one transaction).
+ *
+ * @param {string} showName
+ * @param {Array<{seasonNumber: number, answered: boolean}>} outcomes - answered
+ *   false keeps the stored checked_at, as in recordShowDetailsCheckRow.
+ */
+export async function recordSeasonDetailsCheckRows(showName, outcomes) {
+  return withWriteTx("main", async (db) => {
+    const now = new Date().toISOString();
+    for (const { seasonNumber, answered } of outcomes) {
+      await withRetry(() =>
+        db.run(
+          `INSERT INTO season_details_checks (show_name, season_number, last_attempt, checked_at)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(show_name, season_number) DO UPDATE SET
+             last_attempt = excluded.last_attempt,
+             checked_at = COALESCE(excluded.checked_at, season_details_checks.checked_at)`,
+          [showName, seasonNumber, now, answered ? now : null]
+        )
+      );
+    }
+  });
+}
+
+/**
+ * Remove all of a show's rows (removal cascade). Idempotent.
+ */
+export async function deleteSeasonDetailsCheckRows(showName) {
+  return withWriteTx("main", async (db) => {
+    await withRetry(() =>
+      db.run('DELETE FROM season_details_checks WHERE show_name = ?', [showName])
     );
   });
 }
