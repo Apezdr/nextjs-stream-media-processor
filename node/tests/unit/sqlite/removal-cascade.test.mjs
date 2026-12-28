@@ -101,6 +101,19 @@ describe('removal cascade (R-4 + F-3)', () => {
     expect([...(await repo.getShowDetailsChecks()).keys()]).toEqual(['Surviving Show']);
   });
 
+  it('clearSeasonDetailsChecks forgets every season of exactly that show', async () => {
+    const outcomes = [{ seasonNumber: 1, answered: true }, { seasonNumber: 2, answered: false }];
+    await repo.recordSeasonDetailsChecks('Departed Show', outcomes);
+    await repo.recordSeasonDetailsChecks('Surviving Show', outcomes);
+
+    await repo.clearSeasonDetailsChecks('Departed Show');
+
+    const checks = await repo.getSeasonDetailsChecks();
+    expect([...checks.keys()]).toEqual(['Surviving Show']);
+    expect(checks.get('Surviving Show').get(1)).toEqual({ lastAttempt: expect.any(String), checkedAt: expect.any(String) });
+    expect(checks.get('Surviving Show').get(2)).toEqual({ lastAttempt: expect.any(String), checkedAt: null });
+  });
+
   it('deleteHashesForMedia removes all hash rows for exactly that title and media type', async () => {
     // Seed show-level + season-level rows for the departed show, plus a
     // same-named movie and a different show, which must both survive.

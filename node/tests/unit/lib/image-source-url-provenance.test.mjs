@@ -29,7 +29,7 @@ jest.unstable_mockModule('../../../utils/tmdb.mjs', () => ({
   TmdbNoMatchError: class TmdbNoMatchError extends Error {},
   fetchComprehensiveMediaDetails: jest.fn(),
   getEpisodeDetails: jest.fn(),
-  makeTmdbRequest: jest.fn(),
+  getSeasonDetails: jest.fn(),
 }));
 
 const downloadMediaImages = jest.fn().mockResolvedValue({});

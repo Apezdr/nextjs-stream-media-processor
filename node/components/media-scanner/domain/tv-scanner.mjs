@@ -42,6 +42,9 @@ import {
   getShowDetailsChecks,
   recordShowDetailsCheck,
   clearShowDetailsCheck,
+  getSeasonDetailsChecks,
+  recordSeasonDetailsChecks,
+  clearSeasonDetailsChecks,
   recordMediaIdentity,
   createIdentityClaims
 } from '../data-access/scanner-repository.mjs';
@@ -49,6 +52,7 @@ import { deleteHashesForMedia, generateTVShowHashes } from '../../../sqlite/meta
 import { getTVShowByName } from '../../../sqliteDatabase.mjs';
 import { refreshMissingEpisodes, isFrozenReason } from '../../../lib/metadataGenerator.mjs';
 import { refreshShowDetails } from '../../../lib/showDetailsRefresh.mjs';
+import { refreshDueSeasons } from '../../../lib/seasonDetailsRefresh.mjs';
 import { loadTmdbConfig, getTmdbConfigFilePath, isUpdateAllowed, hasMetadataOverrideKey } from '../../../utils/tmdbConfig.mjs';
 import { resolveCooldownAction } from './cooldown-policy.mjs';
 import { detectBackdropFocal } from '../../../utils/backdropFocalDetector.mjs';
@@ -87,6 +91,11 @@ const TV_DIR_HASH_MAX_DEPTH = (() => {
 // it (refreshDetailsIfDue). Each is due once a day and a scan runs every few
 // minutes, so a small number gets through a library and no scan waits on many.
 const DETAILS_REFRESHES_PER_SCAN = 5;
+
+// The same for seasons (refreshSeasonsIfDue). Most are due every 60 days, so
+// what this number sets is how soon a library gets its first pass: 700 seasons
+// in under four hours of scans.
+const SEASON_REFRESHES_PER_SCAN = 10;
 
 /**
  * Process show assets (poster, logo, backdrop)
@@ -791,6 +800,8 @@ export async function scanTVShows(db, dirPath, prefixPath, basePath, langMap, is
   // shows this scan may ask about.
   const detailsChecks = await getShowDetailsChecks();
   let detailsRefreshesLeft = DETAILS_REFRESHES_PER_SCAN;
+  const seasonChecks = await getSeasonDetailsChecks();
+  let seasonRefreshesLeft = SEASON_REFRESHES_PER_SCAN;
 
   // Bounded concurrency for season processing (moderate load — not unbounded)
   const seasonLimit = pLimit(3);
@@ -1013,7 +1024,8 @@ export async function scanTVShows(db, dirPath, prefixPath, basePath, langMap, is
             check: detailsChecks.get(showName),
           });
           if (detailsRefresh?.attempted) {
-            detailsRefreshesLeft = detailsRefresh.answered ? detailsRefreshesLeft - 1 : 0;
+            detailsRefreshesLeft--;
+            if (!detailsRefresh.answered) detailsRefreshesLeft = seasonRefreshesLeft = 0;
           }
           if (detailsRefresh?.changed) {
             metadataResult = await processShowMetadata({
@@ -1028,7 +1040,7 @@ export async function scanTVShows(db, dirPath, prefixPath, basePath, langMap, is
         // off the STORED seasons (no FS reprocess). The zero-I/O proxy keeps a
         // complete show to one read + an in-memory walk; the generator owns the
         // schema / air-date / cooldown decisions.
-        let backfillWrote = 0;
+        let episodesWritten = 0;
         try {
           const tmdbId = metadataResult.metadata ? JSON.parse(metadataResult.metadata)?.id : null;
           if (tmdbId) {
@@ -1036,20 +1048,35 @@ export async function scanTVShows(db, dirPath, prefixPath, basePath, langMap, is
             if (dbShow?.seasons) {
               // tmdb.config content + updateAllowed are hoisted once per show
               // (top of the iteration) — reuse them, zero new I/O here.
-              backfillWrote = (await backfillMissingEpisodes(showName, showPath, tmdbId, dbShow.seasons, new Date(), updateAllowed)) || 0;
+              episodesWritten += await backfillMissingEpisodes(showName, showPath, tmdbId, dbShow.seasons, new Date(), updateAllowed);
+
+              // Complete episodes may be out of date too. Same limits as the
+              // details check above, for the same reasons.
+              if (seasonRefreshesLeft > 0 && !missingMetadata) {
+                const outcomes = await refreshSeasonsIfDue({
+                  showName, showPath, tmdbConfig, now,
+                  metadata: metadataResult.metadata,
+                  seasons: dbShow.seasons,
+                  checks: seasonChecks.get(showName),
+                  limit: seasonRefreshesLeft,
+                });
+                seasonRefreshesLeft -= outcomes.length;
+                if (outcomes.some((outcome) => !outcome.answered)) detailsRefreshesLeft = seasonRefreshesLeft = 0;
+                for (const { written } of outcomes) episodesWritten += written;
+              }
             }
           }
         } catch (err) {
-          logger.warn(`Episode backfill (fast-skip) failed for ${showName}: ${err.message}`);
+          logger.warn(`Episode refresh (fast-skip) failed for ${showName}: ${err.message}`);
         }
 
-        if (!backfillWrote && !detailsRefresh?.changed) {
+        if (!episodesWritten && !detailsRefresh?.changed) {
           // Nothing rewritten → genuine fast-skip.
           logger.debug(`No changes detected in ${showName}, skipping processing.`);
           continue;
         }
 
-        // The backfill rewrote >=1 episode file, or the show's metadata.json was
+        // An episode's file or picture was written, or the show's metadata.json was
         // refreshed. Fall through to the normal season-rebuild + saveTVShow +
         // generateTVShowHashes below so the new metadata + hash land THIS pass —
         // the frontend then picks it up on the next sync instead of waiting for a
@@ -1058,7 +1085,7 @@ export async function scanTVShows(db, dirPath, prefixPath, basePath, langMap, is
         // when a fill-in actually landed (rare), so the extra work is bounded.
         logger.info(`scanner: TMDB metadata updated for ${showName}, reprocessing inline to refresh hashes`, {
           'media.name': showName, 'media.type': 'tv',
-          'episodes.written': backfillWrote, 'details.refreshed': Boolean(detailsRefresh?.changed),
+          'episodes.written': episodesWritten, 'details.refreshed': Boolean(detailsRefresh?.changed),
         });
       }
       reprocessed++;
@@ -1413,8 +1440,8 @@ export async function scanTVShows(db, dirPath, prefixPath, basePath, langMap, is
 
     // Remove TV shows from the database that no longer exist in the file
     // system. Cascade (R-4 + F-3, Branch 5): clear the show's cooldown row,
-    // its per-episode backfill rows, the record of when TMDB was last asked
-    // about it, and its stored metadata hashes too — a same-named show
+    // its per-episode backfill rows, the records of when TMDB was last asked
+    // about it and its seasons, and its stored metadata hashes too — a same-named show
     // re-added later must start clean, not inherit its predecessor's retry
     // history or serve its frozen hash.
     for (const showName of existingShowNames) {
@@ -1422,6 +1449,7 @@ export async function scanTVShows(db, dirPath, prefixPath, basePath, langMap, is
       await clearMissingMediaData(showName);
       await clearEpisodeRetryForShow(showName);
       await clearShowDetailsCheck(showName);
+      await clearSeasonDetailsChecks(showName);
       await deleteHashesForMedia(db, 'tv', showName);
     }
   } catch (error) {
@@ -1451,28 +1479,68 @@ async function refreshDetailsIfDue({ showName, ...opts }) {
   }
 }
 
+/**
+ * The seasons of a stored show that TMDB can be asked about: numbered folders,
+ * with the episodes published from each.
+ *
+ * @param {string} showPath - absolute path to the show directory
+ * @param {Object} seasons - seasonName -> seasonData
+ */
+function numberedSeasons(showPath, seasons) {
+  return Object.entries(seasons || {}).flatMap(([seasonName, seasonData]) => {
+    const seasonNumber = seasonName.match(/\d+/);
+    if (!seasonNumber) return []; // non-numeric folder (e.g. "Specials")
+    return [{
+      seasonNumber: parseInt(seasonNumber[0], 10),
+      seasonPath: join(showPath, seasonName),
+      episodes: Object.values(seasonData.episodes || {}).filter((ep) => ep.episodeNumber != null),
+    }];
+  });
+}
+
+/**
+ * Bring the episodes of a show's due seasons up to date, and record which
+ * seasons were asked about. What "due" means, and all reading of the details,
+ * is refreshDueSeasons'; it also holds the `update_metadata` freeze.
+ *
+ * @returns {Promise<Array<{seasonNumber: number, answered: boolean, written: number}>>}
+ */
+async function refreshSeasonsIfDue({ showName, showPath, seasons, ...opts }) {
+  const outcomes = await refreshDueSeasons({
+    showName,
+    seasons: numberedSeasons(showPath, seasons).map(({ episodes, ...season }) => ({
+      ...season, episodeNumbers: episodes.map((ep) => ep.episodeNumber),
+    })),
+    ...opts,
+  });
+  if (outcomes.length > 0) await recordSeasonDetailsChecks(showName, outcomes);
+  return outcomes;
+}
+
 // ── Air-date-aware episode-metadata backfill ──────────────────────────────────
-// An additive trigger (the age-based EPISODE_METADATA_REFRESH_DAYS refresh is
-// untouched) that re-pulls thin per-episode metadata once it's likely available
-// upstream. The scanner does only cheap, schema-free work here — a zero-I/O proxy
-// to spot candidates and cooldown-table bookkeeping. ALL metadata-content /
-// TMDB-schema / air-date decisions live in MetadataGenerator.refreshMissingEpisodes
-// (scanner I/O contract). See plans/AIR_DATE_AWARE_EPISODE_BACKFILL.md.
+// An additive trigger (beside refreshSeasonsIfDue) that re-pulls thin per-episode
+// metadata once it's likely available upstream, and fetches a picture that is
+// missing though the details name one. The scanner does only cheap, schema-free
+// work here — a zero-I/O proxy to spot candidates and cooldown-table
+// bookkeeping. ALL metadata-content / TMDB-schema / air-date decisions live in
+// MetadataGenerator.refreshMissingEpisodes (scanner I/O contract). See
+// plans/AIR_DATE_AWARE_EPISODE_BACKFILL.md.
 //
 // Respects the same update_metadata freeze as the rest of the pipeline (see
 // isUpdateAllowed in generateForShow/generateForMovie): both call sites below
 // pass it in, so a show frozen via tmdb.config gets zero backfill activity.
 
 /**
- * End-of-scan hook: hand present-but-thin episodes to the generator for an
- * air-date-aware re-pull, then persist the per-episode cooldown from what it did.
+ * End-of-scan hook: hand episodes that have details but no picture to the
+ * generator, for an air-date-aware re-pull of a thin one and the picture of a
+ * complete one, then persist the per-episode cooldown from what it did.
  *
  * Performance: a fully-complete show does only an in-memory walk and returns
  * before any DB/FS work — the pre-filter `ep.metadata && !ep.thumbnail` lets
  * complete episodes (which have a downloaded thumbnail) fall through with zero
  * I/O. Scope: pure missing-file episodes (no per-episode JSON) are left to the
  * existing `dirHashChanged` generator path; this targets "file present but TMDB
- * was thin at fetch time".
+ * was thin at fetch time" and "picture deleted since".
  *
  * @param {string} showName
  * @param {string} showPath - absolute path to the show directory
@@ -1492,13 +1560,8 @@ async function backfillMissingEpisodes(showName, showPath, tmdbId, seasons, now,
 
   // 1. Zero-I/O pre-filter from presence flags already on episodeData.
   const candidates = [];
-  for (const [seasonName, seasonData] of Object.entries(seasons || {})) {
-    const seasonNumberMatch = seasonName.match(/\d+/);
-    if (!seasonNumberMatch) continue; // non-numeric folder (e.g. "Specials") — skip
-    const seasonNumber = parseInt(seasonNumberMatch[0], 10);
-    const seasonPath = join(showPath, seasonName);
-    for (const ep of Object.values(seasonData.episodes || {})) {
-      if (ep.episodeNumber == null) continue;
+  for (const { seasonNumber, seasonPath, episodes } of numberedSeasons(showPath, seasons)) {
+    for (const ep of episodes) {
       // Complete-looking (has file + thumbnail) or no file at all → skip, no I/O.
       if (!ep.metadata || ep.thumbnail) continue;
       candidates.push({ seasonNumber, episodeNumber: ep.episodeNumber, seasonPath });
@@ -1517,17 +1580,17 @@ async function backfillMissingEpisodes(showName, showPath, tmdbId, seasons, now,
   const outcomes = await refreshMissingEpisodes(tmdbId, candidates, { now, showName });
 
   // 3. Persist the cooldown purely from the generator's outcomes (no schema here).
-  //    A fresh WRITE (or an already-complete file) resolves the episode → clear any
+  //    A fresh WRITE (details or picture) resolves the episode → clear any
   //    cooldown row so it doesn't linger forever. An EXPIRED episode (past the
   //    give-up window — the backfill will never retry it) gets its row pruned too,
   //    but only when a row actually exists: `expired` stays true forever for a
   //    permanently-thin old episode (TMDB has no still), so an unconditional
   //    DELETE would be a per-tick write-transaction no-op for every such episode.
-  //    Only a fetch that came back still thin (or errored) stamps the cooldown to
+  //    Only a fetch that came back still thin (or failed) stamps the cooldown to
   //    back off for EPISODE_MISSING_RETRY_DAYS.
   let written = 0, retried = 0;
   for (const o of outcomes) {
-    if (o.written || o.resolved ||
+    if (o.written ||
         (o.expired && lastAttemptOf.has(`${o.seasonNumber}|${o.episodeNumber}`))) {
       await clearEpisodeRetry(showName, o.seasonNumber, o.episodeNumber);
       if (o.written) written++;

@@ -18,11 +18,12 @@ import {
   getMetadataFilePath,
   getTmdbConfigFilePath,
   getEpisodeMetadataPath,
-  pathExists,
-  getFileAgeDays
+  getEpisodeThumbnailPath,
+  pathExists
 } from '../utils/fileUtils.mjs';
 import { getLastModifiedTime } from '../utils/utils.mjs';
 import { SHOW_DETAILS_MAX_AGE_HOURS } from './showDetailsRefresh.mjs';
+import { SEASON_LIST_MAX_AGE_HOURS, refreshEpisode } from './seasonDetailsRefresh.mjs';
 import {
   downloadMediaImages,
   downloadSeasonPoster,
@@ -31,7 +32,7 @@ import {
 import {
   fetchComprehensiveMediaDetails,
   getEpisodeDetails,
-  makeTmdbRequest,
+  getSeasonDetails,
   TmdbNoMatchError
 } from '../utils/tmdb.mjs';
 import {
@@ -41,12 +42,12 @@ import {
 } from '../components/media-scanner/domain/image-conventions.mjs';
 
 const logger = createCategoryLogger('metadata-generator');
-const episode_metadata_refresh_days = parseInt(process.env.EPISODE_METADATA_REFRESH_DAYS) || 4;
 
 // Air-date-aware episode-metadata backfill cadence — the additive "thin episode"
-// trigger, distinct from the age-based refresh above. A thin episode is re-checked
-// against TMDB at most once per RETRY_DAYS, and only while within WINDOW_DAYS of its
-// air date; after that the age-based refresh owns it. The scanner identifies
+// trigger, distinct from the comparison with the season list
+// (seasonDetailsRefresh.mjs). A thin episode is re-checked against TMDB at most once
+// per RETRY_DAYS, and only while within WINDOW_DAYS of its air date; after that the
+// comparison owns it. The scanner identifies
 // candidates cheaply (presence flags) and persists the cooldown, but ALL schema +
 // file-content + air-date decisions live here. See plans/AIR_DATE_AWARE_EPISODE_BACKFILL.md.
 const EPISODE_MISSING_RETRY_DAYS = parseInt(process.env.EPISODE_MISSING_RETRY_DAYS) || 3;
@@ -59,21 +60,26 @@ function isEpisodeMetadataSparse(data) {
   return !data || !data.name || !data.overview || !data.still_path;
 }
 
+const daysBetween = (a, b) => (a - b) / 86400000;
+
+/** Whether this episode was tried too recently to try again. */
+function isEpisodeCoolingDown({ lastAttempt, now }) {
+  return Boolean(lastAttempt) && daysBetween(now, new Date(lastAttempt)) < EPISODE_MISSING_RETRY_DAYS;
+}
+
 /**
  * Should we (re)attempt a TMDB pull for this episode now?
  *  - air_date must be known (TBA episodes wait — no benefit polling blind)
- *  - within the give-up window (after which the age-based refresh owns it)
+ *  - within the give-up window (after which the season-list comparison owns it)
  *  - past the per-episode cooldown
  */
 function isEpisodeBackfillDue({ airDate, lastAttempt, now }) {
   if (!airDate) return false;
   const air = new Date(airDate);
   if (isNaN(air.getTime())) return false;
-  const daysBetween = (a, b) => (a - b) / 86400000;
   if (now < air) return false;
   if (daysBetween(now, air) > EPISODE_MISSING_WINDOW_DAYS) return false;
-  if (lastAttempt && daysBetween(now, new Date(lastAttempt)) < EPISODE_MISSING_RETRY_DAYS) return false;
-  return true;
+  return !isEpisodeCoolingDown({ lastAttempt, now });
 }
 
 /**
@@ -102,7 +108,7 @@ export function isFrozenReason(reason) {
 /**
  * Past the give-up window (air_date known and more than
  * EPISODE_MISSING_WINDOW_DAYS ago)? Once true it stays true — the backfill
- * will never fire again for this episode (the age-based refresh owns it), so
+ * will never fire again for this episode (the season-list comparison owns it), so
  * the scanner should prune its cooldown row rather than orphan it.
  */
 function isEpisodeBackfillExpired({ airDate, now }) {
@@ -1162,9 +1168,11 @@ export class MetadataGenerator {
    */
   async getSeasonDetails(tmdbId, seasonNumber) {
     try {
-      // Use the correct TMDB API endpoint for season details
-      const data = await makeTmdbRequest(`/tv/${tmdbId}/season/${seasonNumber}`);
-      return data;
+      // An older list may lack the episode that brought us here. A forceRefresh
+      // takes no stored one.
+      return await getSeasonDetails(tmdbId, seasonNumber, {
+        maxAgeHours: this.config.forceRefresh ? 0 : SEASON_LIST_MAX_AGE_HOURS
+      });
     } catch (error) {
       this.logger.warn(`Failed to get season ${seasonNumber} details for show ${tmdbId}: ${error.message}`);
       return null;
@@ -1216,56 +1224,51 @@ export class MetadataGenerator {
    * @param {number} tmdbId - TMDB show ID
    * @param {number} seasonNumber - Season number
    * @param {number} episodeNumber - Episode number
-   * @param {Object} episodeData - Episode data from season
+   * @param {Object} episodeData - Episode data from season: its details in full
    * @param {string} transactionId - Transaction ID for logging
    * @returns {Promise<Object>} Episode processing result
    */
   async processEpisode(seasonPath, tmdbId, seasonNumber, episodeNumber, episodeData, transactionId, showName) {
     try {
-      const episodeMetadataPath = getEpisodeMetadataPath(seasonPath, episodeNumber);
-
-      // Check if episode metadata is recent (if not forcing refresh)
       if (!this.config.forceRefresh) {
-        const exists = await pathExists(episodeMetadataPath);
-        if (exists) {
-          const ageDays = await getFileAgeDays(episodeMetadataPath);
-          const refreshDays = episode_metadata_refresh_days;
-          if (ageDays !== null && ageDays < refreshDays) {
-            return { success: true, updated: false, reason: 'up-to-date' };
-          }
-        }
+        const { updated, picture } = await refreshEpisode({
+          tmdbId, seasonNumber, episodeNumber, seasonPath, listed: episodeData, showName,
+          generateBlurhash: this.config.generateBlurhash,
+        });
+        return {
+          success: true,
+          updated,
+          ...(updated ? {} : { reason: 'up-to-date' }),
+          thumbnailDownloaded: picture?.success || false,
+          thumbnailOutcome: picture?.outcome
+        };
       }
 
-      // Get detailed episode data. A forceRefresh (tmdb.config edit / rescan)
-      // bypasses the TMDB response cache so the rewrite reflects TMDB's current
-      // state, not the 60-day-cached version.
-      const detailedEpisodeData = await getEpisodeDetails(tmdbId, seasonNumber, episodeNumber, { forceRefresh: this.config.forceRefresh });
+      // forceRefresh (tmdb.config edit / rescan): the files on disk may be
+      // another entity's, so nothing is compared with them. Bypasses the TMDB
+      // response cache so the rewrite reflects TMDB's current state.
+      const detailedEpisodeData = await getEpisodeDetails(tmdbId, seasonNumber, episodeNumber, { forceRefresh: true });
 
       // Write episode metadata
-      await writeMetadataFile(episodeMetadataPath, detailedEpisodeData);
+      await writeMetadataFile(getEpisodeMetadataPath(seasonPath, episodeNumber), detailedEpisodeData);
 
-      // forceRefresh → drop any existing thumbnail first, so a new entity that
-      // lacks a still doesn't keep the previous id's thumbnail.
-      if (this.config.forceRefresh) {
-        await this._forceWipeImage(
-          path.join(seasonPath, `${episodeNumber.toString().padStart(2, '0')} - Thumbnail.jpg`),
-          {
-            'media.name': showName,
-            'media.type': 'tv',
-            'image.type': 'episode-thumbnail',
-            season: seasonNumber,
-            episode: episodeNumber,
-            transactionId,
-          }
-        );
-      }
+      // Drop any existing thumbnail first, so a new entity that lacks a still
+      // doesn't keep the previous id's thumbnail.
+      await this._forceWipeImage(getEpisodeThumbnailPath(seasonPath, episodeNumber), {
+        'media.name': showName,
+        'media.type': 'tv',
+        'image.type': 'episode-thumbnail',
+        season: seasonNumber,
+        episode: episodeNumber,
+        transactionId,
+      });
 
       // Download episode thumbnail if available
       let thumbnailResult = null;
       if (detailedEpisodeData?.still_path) {
         const thumbnailUrl = `https://image.tmdb.org/t/p/original${detailedEpisodeData.still_path}`;
         thumbnailResult = await downloadEpisodeThumbnail(thumbnailUrl, seasonPath, episodeNumber, {
-          forceDownload: this.config.forceRefresh,
+          forceDownload: true,
           generateBlurhash: this.config.generateBlurhash,
           mediaName: showName,
           mediaType: 'tv'
@@ -1420,14 +1423,15 @@ export class MetadataGenerator {
 
 /**
  * Air-date-aware episode-metadata backfill. The TV scanner cheaply identifies
- * candidate episodes (present-but-thin, via episodeData presence flags — no file
- * reads, no schema) and hands them here with their cooldown `lastAttempt`. This
+ * candidate episodes (details but no picture, via episodeData presence flags — no
+ * file reads, no schema) and hands them here with their cooldown `lastAttempt`. This
  * function owns ALL the schema + file-content decisions the scanner must not make:
  * it reads each existing per-episode file, judges sparseness, reads `air_date`,
  * applies the due-gate, and fetches + writes only when due. It writes only on a
  * non-sparse TMDB response — no mtime bump (and thus no false hash move) on a
- * still-thin one. Standalone (no MetadataGenerator instance / no image reconcile);
- * does NOT touch full-show generation or the age-based refresh.
+ * still-thin one. An episode with complete details only gets its missing picture.
+ * Standalone (no MetadataGenerator instance / no image reconcile);
+ * does NOT touch full-show generation or the comparison with the season list.
  * See plans/AIR_DATE_AWARE_EPISODE_BACKFILL.md.
  *
  * @param {number} tmdbId - TMDB show id
@@ -1436,9 +1440,9 @@ export class MetadataGenerator {
  * @param {Date} [opts.now=new Date()] - evaluation time for the due-gate
  * @param {boolean} [opts.generateBlurhash=true] - blurhash for any newly-downloaded thumbnail
  * @param {string} [opts.showName] - thumbnail bookkeeping / logging
- * @returns {Promise<Array<{seasonNumber:number, episodeNumber:number, attempted:boolean, written:boolean, resolved:boolean, expired:boolean, airDate:string|null}>>}
- *   `resolved` = the on-disk file is no longer thin (scanner should clear its cooldown row);
- *   `attempted` = a TMDB fetch ran (scanner should stamp the cooldown);
+ * @returns {Promise<Array<{seasonNumber:number, episodeNumber:number, attempted:boolean, written:boolean, expired:boolean, airDate:string|null}>>}
+ *   `written` = the details or the picture was written (scanner should clear its cooldown row);
+ *   `attempted` = a fetch ran (scanner should stamp the cooldown when nothing was written);
  *   `expired` = past the give-up window, backfill will never retry (scanner should prune the cooldown row).
  */
 export async function refreshMissingEpisodes(tmdbId, candidates, opts = {}) {
@@ -1446,14 +1450,25 @@ export async function refreshMissingEpisodes(tmdbId, candidates, opts = {}) {
   const results = [];
 
   for (const { seasonNumber, episodeNumber, seasonPath, lastAttempt = null } of candidates) {
-    const base = { seasonNumber, episodeNumber, attempted: false, written: false, resolved: false, expired: false, airDate: null };
+    const base = { seasonNumber, episodeNumber, attempted: false, written: false, expired: false, airDate: null };
     try {
-      // Confirm the file is actually thin (the scanner's proxy is a zero-I/O
-      // approximation). A non-sparse file means it resolved already (e.g. the
-      // age-based refresh filled it) → tell the scanner to drop the cooldown row.
+      // The scanner's proxy says only that there is a file and no picture. With
+      // complete details it is the picture that is missing: Sonarr deletes it
+      // with the video it replaces, while the details, written since, survive.
+      // Fetch the one they name. No give-up window: any episode can be upgraded.
       const existing = await readMetadataFile(getEpisodeMetadataPath(seasonPath, episodeNumber));
       if (!isEpisodeMetadataSparse(existing)) {
-        results.push({ ...base, resolved: true });
+        const airDate = existing.air_date || null;
+        if (isEpisodeCoolingDown({ lastAttempt, now })) {
+          results.push({ ...base, airDate });
+          continue;
+        }
+        const picture = await downloadEpisodeThumbnail(`https://image.tmdb.org/t/p/original${existing.still_path}`, seasonPath, episodeNumber, {
+          generateBlurhash,
+          mediaName: showName,
+          mediaType: 'tv',
+        });
+        results.push({ ...base, attempted: true, written: picture.success, airDate });
         continue;
       }
 
