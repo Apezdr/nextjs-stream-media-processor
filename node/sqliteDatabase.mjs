@@ -301,6 +301,18 @@ export async function initializeSchema(dbType, db) {
       );
     `);
 
+    // When TMDB was last asked about a show's details with nothing on disk
+    // calling for it (lib/showDetailsRefresh.mjs). `last_attempt` paces the
+    // next try, whatever came back; `checked_at` is the last time TMDB
+    // answered, and stays put when an attempt fails.
+    await db.exec(`
+      CREATE TABLE IF NOT EXISTS show_details_checks (
+        show_name TEXT PRIMARY KEY,
+        last_attempt TEXT,
+        checked_at TEXT
+      );
+    `);
+
     // Reverse index of the .mediaid.json sidecars on the media volume.
     //
     // THIS TABLE IS A REBUILDABLE CACHE, NOT AUTHORITATIVE STATE. The durable
@@ -1832,6 +1844,57 @@ export async function clearEpisodeMetadataMissingForShow(showName) {
 }
 
 /**
+ * Every show's row in show_details_checks. One read serves a whole scan.
+ *
+ * @returns {Promise<Array<{showName: string, lastAttempt: string|null, checkedAt: string|null}>>}
+ */
+export async function getShowDetailsCheckRows() {
+  return withDb("main", async (db) => {
+    const rows = await withRetry(() => db.all('SELECT * FROM show_details_checks'));
+    return rows.map((r) => ({
+      showName: r.show_name,
+      lastAttempt: r.last_attempt,
+      checkedAt: r.checked_at,
+    }));
+  });
+}
+
+/**
+ * Record that TMDB was asked about a show's details (upsert).
+ *
+ * @param {string} showName
+ * @param {{answered: boolean}} outcome - false keeps the stored checked_at: an
+ *   attempt that failed says nothing about the show.
+ */
+export async function recordShowDetailsCheckRow(showName, { answered }) {
+  return withWriteTx("main", async (db) => {
+    const now = new Date().toISOString();
+    await withRetry(() =>
+      db.run(
+        `INSERT INTO show_details_checks (show_name, last_attempt, checked_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(show_name) DO UPDATE SET
+           last_attempt = excluded.last_attempt,
+           checked_at = COALESCE(excluded.checked_at, show_details_checks.checked_at)`,
+        [showName, now, answered ? now : null]
+      )
+    );
+  });
+}
+
+/**
+ * Remove a show's row (removal cascade, as clearEpisodeMetadataMissingForShow).
+ * Idempotent.
+ */
+export async function deleteShowDetailsCheckRow(showName) {
+  return withWriteTx("main", async (db) => {
+    await withRetry(() =>
+      db.run('DELETE FROM show_details_checks WHERE show_name = ?', [showName])
+    );
+  });
+}
+
+/**
  * Generate a cache key for TMDB API requests
  * @param {string} endpoint - TMDB API endpoint
  * @param {Object} params - Request parameters
@@ -1872,6 +1935,10 @@ export async function getTmdbCache(endpoint, params = {}, customCacheKey = null)
           data: JSON.parse(cached.response_data),
           cached: true,
           cachedAt: cached.created_at,
+          // When TMDB last gave or confirmed this reply. Not created_at, which
+          // the upsert in setTmdbCache leaves at the first store; nothing but
+          // that upsert writes last_accessed.
+          storedAt: cached.last_accessed,
           expiresAt: cached.expires_at,
           etag: cached.etag || null
         };

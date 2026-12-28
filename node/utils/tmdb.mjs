@@ -91,6 +91,17 @@ async function forgetTmdbNotFound(endpoint, params) {
   }
 }
 
+// How long a stored reply is kept (T-2: one lifetime for every endpoint).
+const CACHE_TTL_HOURS = 1440;
+
+/**
+ * Whether a stored reply may answer for a caller that wants one no older than
+ * `maxAgeHours`. No limit accepts any reply still inside its lifetime. A reply
+ * whose age cannot be told is too old, and 0 never accepts one.
+ */
+const isYoungEnough = (storedAt, maxAgeHours) =>
+  maxAgeHours == null || Date.now() - Date.parse(storedAt) < maxAgeHours * 3600_000;
+
 /**
  * Helper function to make TMDB API requests with caching and retry logic
  * @param {string} endpoint - TMDB API endpoint (e.g., '/search/movie')
@@ -100,16 +111,21 @@ async function forgetTmdbNotFound(endpoint, params) {
  * @param {boolean} forceRefresh - Force refresh cache (default: false)
  * @param {boolean} includeBlurhash - Include blurhash data for images (default: false)
  * @param {string|null} ifNoneMatch - ETag for conditional request (If-None-Match header)
+ * @param {number|null} maxAgeHours - Ask TMDB again when the stored reply is older
+ *   than this (default: null = use it for its whole lifetime). The reply is still
+ *   stored for `cacheTtlHours`, so its ETag is there to ask with, and an unchanged
+ *   answer costs a 304.
  * @returns {Promise<Object>} TMDB API response data with ETag support
  */
 export const makeTmdbRequest = async (
   endpoint,
   params = {},
   maxRetries = 3,
-  cacheTtlHours = 1440,
+  cacheTtlHours = CACHE_TTL_HOURS,
   forceRefresh = false,
   includeBlurhash = false,
   ifNoneMatch = null,
+  maxAgeHours = null,
 ) => {
   // Clean up expired cache entries periodically (10% chance)
   // Fire and forget to avoid blocking
@@ -142,7 +158,8 @@ export const makeTmdbRequest = async (
         endpoint: endpoint,
       },
       async () => {
-        return await getTmdbCache(endpoint, params, cacheKey);
+        const stored = await getTmdbCache(endpoint, params, cacheKey);
+        return stored && isYoungEnough(stored.storedAt, maxAgeHours) ? stored : null;
       },
     );
 
@@ -174,9 +191,10 @@ export const makeTmdbRequest = async (
   }
 
   // Conditional revalidation (T-1): we're about to refetch — either the row
-  // expired or forceRefresh skipped the read. If the caller didn't supply an
-  // If-None-Match, ride the stored ETag out so TMDB can answer 304 instead of
-  // shipping the payload; the 304 branch below then re-ups the stored row.
+  // expired, it is older than maxAgeHours allows, or forceRefresh skipped the
+  // read. If the caller didn't supply an If-None-Match, ride the stored ETag
+  // out so TMDB can answer 304 instead of shipping the payload; the 304 branch
+  // below then re-ups the stored row.
   let staleEntry = null;
   if (!ifNoneMatch) {
     staleEntry = await getTmdbCacheEntryAnyAge(endpoint, params, cacheKey);
@@ -396,6 +414,13 @@ export const makeTmdbRequest = async (
 };
 
 /**
+ * makeTmdbRequest for the title helpers below, which take a `maxAgeHours`
+ * option (null accepts any stored reply).
+ */
+const requestDetails = (endpoint, { params = {}, includeBlurhash = false, maxAgeHours = null } = {}) =>
+  makeTmdbRequest(endpoint, params, 3, CACHE_TTL_HOURS, false, includeBlurhash, null, maxAgeHours);
+
+/**
  * Search for movies or TV shows
  * @param {string} type - 'movie' or 'tv'
  * @param {string} query - Search query
@@ -507,21 +532,15 @@ export const findTmdbIdsByExternalId = async (source, externalId, type) => {
  * @param {string} type - 'movie' or 'tv'
  * @param {string|number} id - TMDB ID
  * @param {boolean} includeBlurhash - Include blurhash data for images
+ * @param {{maxAgeHours?: number|null}} opts - See makeTmdbRequest
  * @returns {Promise<Object>} Media details with last_updated timestamp
  */
-export const getMediaDetails = async (type, id, includeBlurhash = false) => {
+export const getMediaDetails = async (type, id, includeBlurhash = false, { maxAgeHours = null } = {}) => {
   if (!["movie", "tv"].includes(type)) {
     throw new TmdbInvalidRequestError('Type must be "movie" or "tv"');
   }
 
-  const data = await makeTmdbRequest(
-    `/${type}/${id}`,
-    {},
-    3,
-    1440,
-    false,
-    includeBlurhash,
-  );
+  const data = await requestDetails(`/${type}/${id}`, { includeBlurhash, maxAgeHours });
 
   // Add last updated timestamp like the Python script
   data.last_updated = new Date().toISOString();
@@ -700,12 +719,14 @@ function classifyRole(episodeCount) {
  * @param {string} type - 'movie' or 'tv'
  * @param {string|number} id - TMDB ID
  * @param {boolean} includeGuestCast - Include guest_cast array (default: false)
+ * @param {{maxAgeHours?: number|null}} opts - See makeTmdbRequest
  * @returns {Promise<Object>} Object with cast (all), recurring_cast (TV only, 3-7 eps), and optionally guest_cast (TV only, <3 eps)
  */
 export const getStructuredMediaCast = async (
   type,
   id,
   includeGuestCast = false,
+  { maxAgeHours = null } = {},
 ) => {
   if (!["movie", "tv"].includes(type)) {
     throw new TmdbInvalidRequestError('Type must be "movie" or "tv"');
@@ -715,12 +736,12 @@ export const getStructuredMediaCast = async (
     // One credits call serves both lists: every cast member (films get no
     // recurring/guest split) plus the key crew, so the info page can credit
     // the director, writers, producers, composer, cinematographer and editor.
-    const data = await makeTmdbRequest(`/movie/${id}/credits`);
+    const data = await requestDetails(`/movie/${id}/credits`, { maxAgeHours });
     return { cast: formatBasicCast(data.cast), crew: formatKeyCrew(data.crew) };
   }
 
   // For TV shows, use aggregate_credits to get episode counts
-  const data = await makeTmdbRequest(`/tv/${id}/aggregate_credits`);
+  const data = await requestDetails(`/tv/${id}/aggregate_credits`, { maxAgeHours });
   const allCast = formatAggregateCast(data.cast);
 
   // The cast array contains ALL cast members (unchanged for backward compatibility)
@@ -750,14 +771,15 @@ export const getStructuredMediaCast = async (
  * Get videos/trailers for a movie or TV show
  * @param {string} type - 'movie' or 'tv'
  * @param {string|number} id - TMDB ID
+ * @param {{maxAgeHours?: number|null}} opts - See makeTmdbRequest
  * @returns {Promise<Object>} Videos data with trailer_url
  */
-export const getMediaVideos = async (type, id) => {
+export const getMediaVideos = async (type, id, { maxAgeHours = null } = {}) => {
   if (!["movie", "tv"].includes(type)) {
     throw new TmdbInvalidRequestError('Type must be "movie" or "tv"');
   }
 
-  const data = await makeTmdbRequest(`/${type}/${id}/videos`);
+  const data = await requestDetails(`/${type}/${id}/videos`, { maxAgeHours });
 
   // Find YouTube trailer (matching Python script logic)
   const trailer = data.results?.find(
@@ -779,23 +801,19 @@ export const getMediaVideos = async (type, id) => {
  * @param {string} type - 'movie' or 'tv'
  * @param {string|number} id - TMDB ID
  * @param {boolean} includeBlurhash - Include blurhash data for images
+ * @param {{maxAgeHours?: number|null}} opts - See makeTmdbRequest
  * @returns {Promise<Object>} Images data with logo_path
  */
-export const getMediaImages = async (type, id, includeBlurhash = false) => {
+export const getMediaImages = async (type, id, includeBlurhash = false, { maxAgeHours = null } = {}) => {
   if (!["movie", "tv"].includes(type)) {
     throw new TmdbInvalidRequestError('Type must be "movie" or "tv"');
   }
 
-  const data = await makeTmdbRequest(
-    `/${type}/${id}/images`,
-    {
-      include_image_language: "en,null",
-    },
-    3,
-    1440,
-    false,
+  const data = await requestDetails(`/${type}/${id}/images`, {
+    params: { include_image_language: "en,null" },
     includeBlurhash,
-  );
+    maxAgeHours,
+  });
 
   // Find English logo (matching Python script logic)
   const logo = data.logos?.find((image) => image.iso_639_1 === "en");
@@ -815,15 +833,16 @@ export const getMediaImages = async (type, id, includeBlurhash = false) => {
  * Get content rating for a movie or TV show
  * @param {string} type - 'movie' or 'tv'
  * @param {string|number} id - TMDB ID
+ * @param {{maxAgeHours?: number|null}} opts - See makeTmdbRequest
  * @returns {Promise<Object>} Rating data
  */
-export const getMediaRating = async (type, id) => {
+export const getMediaRating = async (type, id, { maxAgeHours = null } = {}) => {
   if (!["movie", "tv"].includes(type)) {
     throw new TmdbInvalidRequestError('Type must be "movie" or "tv"');
   }
 
   const endpoint = type === "movie" ? "release_dates" : "content_ratings";
-  const data = await makeTmdbRequest(`/${type}/${id}/${endpoint}`);
+  const data = await requestDetails(`/${type}/${id}/${endpoint}`, { maxAgeHours });
 
   let rating = null;
 
@@ -983,6 +1002,8 @@ export function pickSearchResultByYear(results, name, type) {
  * @param {string} type - 'movie' or 'tv'
  * @param {string|number} tmdbId - Optional TMDB ID (if known)
  * @param {boolean} includeBlurhash - Include blurhash data for images
+ * @param {{maxAgeHours?: number|null}} opts - The oldest stored reply each of the
+ *   detail requests may use (see makeTmdbRequest). The name search is not covered.
  * @returns {Promise<Object>} Comprehensive media details
  */
 export const fetchComprehensiveMediaDetails = async (
@@ -990,6 +1011,7 @@ export const fetchComprehensiveMediaDetails = async (
   type = "tv",
   tmdbId = null,
   includeBlurhash = false,
+  { maxAgeHours = null } = {},
 ) => {
   let id = tmdbId;
 
@@ -1013,11 +1035,11 @@ export const fetchComprehensiveMediaDetails = async (
 
   // Fetch all details in parallel
   const [details, castData, videos, images, rating] = await Promise.all([
-    getMediaDetails(type, id, includeBlurhash),
-    getStructuredMediaCast(type, id, false), // Get structured cast (main + recurring, no guest)
-    getMediaVideos(type, id),
-    getMediaImages(type, id, includeBlurhash),
-    getMediaRating(type, id),
+    getMediaDetails(type, id, includeBlurhash, { maxAgeHours }),
+    getStructuredMediaCast(type, id, false, { maxAgeHours }), // Get structured cast (main + recurring, no guest)
+    getMediaVideos(type, id, { maxAgeHours }),
+    getMediaImages(type, id, includeBlurhash, { maxAgeHours }),
+    getMediaRating(type, id, { maxAgeHours }),
   ]);
 
   // Combine all data similar to Python script

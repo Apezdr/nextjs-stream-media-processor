@@ -52,6 +52,7 @@ export async function writeMetadataFile(filePath, data) {
     delete cleanData._cachedAt;
     delete cleanData._etag;
     delete cleanData._expiresAt;
+    delete cleanData._notModified;
     
     // Add last_updated timestamp if not present
     const dataWithTimestamp = {

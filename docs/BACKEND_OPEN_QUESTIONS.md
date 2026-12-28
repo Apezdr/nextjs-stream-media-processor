@@ -119,6 +119,7 @@ These 2026-07-07 decisions required no code — they resolved by documenting cur
 |----|----------------------|---------------|
 | **G-4** | Override merge stays shallow, permanently; nested edits require supplying the whole top-level value. | §3 Override entry; Appendix B (`metadata` field) |
 | **T-2** | The flat 60-day TMDB cache TTL stays uniform across endpoints. | §3 TMDB cache row (TTL paragraph) |
+| **T-2a** | *(2026-12-27, narrows T-2; shipped with its code)* Replies are still kept 60 days, but a show's own details may not come from one older than 24 h: 60-day-old replies left running shows without most of a season's guest stars. | §3 TMDB cache row (`maxAgeHours` paragraph) |
 | **T-7** | No TMDB circuit breaker; layered retry + 24 h cooldown is the accepted posture. | §2.4 (accepted-posture block) |
 | **P-1a** | Unused by-id SQLite getters are kept deliberately as a cross-repo parity contract (maintain in lockstep). | §4.7 |
 | **A-2** | `PUT /api/admin/metadata/config` full-replace-on-omit is load-bearing override-revert; never convert to merge/PATCH. | §4.6 warning block |

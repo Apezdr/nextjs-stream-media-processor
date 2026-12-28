@@ -92,6 +92,15 @@ describe('removal cascade (R-4 + F-3)', () => {
     ).toBe(1);
   });
 
+  it('clearShowDetailsCheck forgets exactly that show', async () => {
+    await repo.recordShowDetailsCheck('Departed Show', { answered: true });
+    await repo.recordShowDetailsCheck('Surviving Show', { answered: true });
+
+    await repo.clearShowDetailsCheck('Departed Show');
+
+    expect([...(await repo.getShowDetailsChecks()).keys()]).toEqual(['Surviving Show']);
+  });
+
   it('deleteHashesForMedia removes all hash rows for exactly that title and media type', async () => {
     // Seed show-level + season-level rows for the departed show, plus a
     // same-named movie and a different show, which must both survive.

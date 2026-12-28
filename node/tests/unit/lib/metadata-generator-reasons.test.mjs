@@ -250,7 +250,33 @@ describe('B-1: scanner-triggered fetches never request embedded blurhash', () =>
     const result = await generator.generateForShow('Blurhash Show');
 
     expect(result.success).toBe(true);
-    expect(fetchComprehensiveMediaDetails).toHaveBeenCalledWith('Blurhash Show', 'tv', 4321, false);
+    expect(fetchComprehensiveMediaDetails).toHaveBeenCalledWith('Blurhash Show', 'tv', 4321, false, expect.anything());
+  });
+});
+
+describe('how old a stored TMDB reply a show-level fetch may use', () => {
+  it.each([
+    ['a day on an ordinary refetch', false, 24],
+    ['none on a forceRefresh', true, 0],
+  ])('%s', async (_label, forceRefresh, maxAgeHours) => {
+    const name = `Aging Show ${forceRefresh}`;
+    await fs.mkdir(join(baseDir, 'tv', name), { recursive: true });
+    await fs.writeFile(join(baseDir, 'tv', name, 'tmdb.config'), JSON.stringify({ tmdb_id: 99 }));
+    fetchComprehensiveMediaDetails.mockResolvedValue({ id: 99, name });
+
+    const generator = await MetadataGenerator.create({ basePath: baseDir, forceRefresh, generateBlurhash: false });
+    await generator.generateForShow(name);
+
+    expect(fetchComprehensiveMediaDetails).toHaveBeenCalledWith(name, 'tv', 99, false, { maxAgeHours });
+  });
+
+  it('a show with no pinned id is held to the same limit', async () => {
+    await fs.mkdir(join(baseDir, 'tv', 'Unpinned Show'), { recursive: true });
+    fetchComprehensiveMediaDetails.mockResolvedValue({ id: 98, name: 'Unpinned Show' });
+
+    await (await makeGenerator()).generateForShow('Unpinned Show');
+
+    expect(fetchComprehensiveMediaDetails).toHaveBeenCalledWith('Unpinned Show', 'tv', null, false, { maxAgeHours: 24 });
   });
 });
 

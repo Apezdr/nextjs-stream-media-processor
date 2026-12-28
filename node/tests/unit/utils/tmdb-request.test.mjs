@@ -10,6 +10,8 @@
  *  - cache hits return without touching the network or the revalidation path
  *  - failures keep TMDB's status (and Retry-After) on the thrown error
  *  - a TMDB 404 is remembered for a day and answered without a network call
+ *  - maxAgeHours: a stored reply older than the caller allows is asked for
+ *    again with its ETag, and is still stored for the full 60 days
  */
 
 import { describe, it, expect, jest, beforeEach, afterEach } from '@jest/globals';
@@ -42,7 +44,7 @@ jest.unstable_mockModule('../../../utils/tmdbBlurhash.mjs', () => ({
   enhanceTmdbResponseWithBlurhash: jest.fn(async (d) => d),
 }));
 
-const { makeTmdbRequest, TmdbRequestError } = await import('../../../utils/tmdb.mjs');
+const { makeTmdbRequest, fetchComprehensiveMediaDetails, TmdbRequestError } = await import('../../../utils/tmdb.mjs');
 const { withWriteTx } = await import('../../../sqliteDatabase.mjs');
 
 beforeEach(() => {
@@ -97,6 +99,71 @@ describe('T-1 conditional revalidation', () => {
     const setArgs = setTmdbCache.mock.calls[0];
     expect(setArgs[5]).toBe('W/"fresh"');
     expect(result).toMatchObject({ id: 9, _cached: false, _etag: 'W/"fresh"' });
+  });
+});
+
+describe('maxAgeHours: the oldest stored reply a caller accepts', () => {
+  const hoursAgo = (h) => new Date(Date.now() - h * 3600_000).toISOString();
+  // First stored long ago and confirmed since, as the upsert leaves a row.
+  const stored = (storedAt) => ({ data: { id: 5, name: 'Stored' }, etag: 'W/"v1"', cachedAt: hoursAgo(900), storedAt });
+  const ask = (maxAgeHours) => makeTmdbRequest('/tv/5', {}, 3, 1440, false, false, null, maxAgeHours);
+
+  const holdRow = (row) => {
+    getTmdbCache.mockImplementation(async (_e, _p, key) => (String(key).endsWith('_notfound') ? null : row));
+    getTmdbCacheEntryAnyAge.mockResolvedValue(row);
+  };
+
+  it('answers from a reply inside the limit', async () => {
+    holdRow(stored(hoursAgo(23)));
+    expect(await ask(24)).toMatchObject({ name: 'Stored', _cached: true });
+    expect(axiosGet).not.toHaveBeenCalled();
+  });
+
+  it('asks again past the limit, with the stored ETag, and keeps an unchanged reply for 60 days', async () => {
+    holdRow(stored(hoursAgo(25)));
+    axiosGet.mockResolvedValue({ status: 304, headers: {} });
+
+    expect(await ask(24)).toMatchObject({ name: 'Stored', _notModified: true });
+
+    expect(axiosGet.mock.calls[0][1].headers['If-None-Match']).toBe('W/"v1"');
+    expect(setTmdbCache.mock.calls[0][3]).toBe(1440);
+  });
+
+  it('takes the new answer when TMDB has one', async () => {
+    holdRow(stored(hoursAgo(25)));
+    axiosGet.mockResolvedValue({ status: 200, data: { id: 5, name: 'New' }, headers: { etag: 'W/"v2"' } });
+    expect(await ask(24)).toMatchObject({ name: 'New', _cached: false });
+  });
+
+  it.each([
+    ['0 accepts none, however new', () => new Date().toISOString(), 0],
+    ['a row that cannot say how old it is is too old', () => null, 24],
+  ])('%s', async (_label, storedAt, limit) => {
+    holdRow(stored(storedAt()));
+    axiosGet.mockResolvedValue({ status: 304, headers: {} });
+    await ask(limit);
+    expect(axiosGet).toHaveBeenCalledTimes(1);
+  });
+
+  it('a caller that sets no limit still gets a reply of any age', async () => {
+    holdRow(stored(hoursAgo(1400)));
+    expect(await makeTmdbRequest('/tv/5', {})).toMatchObject({ name: 'Stored', _cached: true });
+    expect(axiosGet).not.toHaveBeenCalled();
+  });
+
+  it('fetchComprehensiveMediaDetails holds all five detail requests to it', async () => {
+    holdRow(stored(hoursAgo(25)));
+    axiosGet.mockResolvedValue({ status: 304, headers: {} });
+
+    await fetchComprehensiveMediaDetails('A Show', 'tv', 5, false, { maxAgeHours: 24 });
+
+    expect(axiosGet.mock.calls.map(([url]) => url.split('/3')[1]).sort()).toEqual([
+      '/tv/5', '/tv/5/aggregate_credits', '/tv/5/content_ratings', '/tv/5/images', '/tv/5/videos',
+    ]);
+
+    axiosGet.mockClear();
+    await fetchComprehensiveMediaDetails('A Show', 'tv', 5, false);
+    expect(axiosGet).not.toHaveBeenCalled();
   });
 });
 
