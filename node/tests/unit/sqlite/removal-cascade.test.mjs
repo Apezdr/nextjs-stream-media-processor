@@ -101,6 +101,17 @@ describe('removal cascade (R-4 + F-3)', () => {
     expect([...(await repo.getShowDetailsChecks()).keys()]).toEqual(['Surviving Show']);
   });
 
+  it('clearMovieDetailsCheck forgets exactly that film, and no show of the same name', async () => {
+    await repo.recordMovieDetailsCheck('Departed Show', { answered: true });
+    await repo.recordMovieDetailsCheck('Surviving Film', { answered: true });
+    await repo.recordShowDetailsCheck('Departed Show', { answered: true });
+
+    await repo.clearMovieDetailsCheck('Departed Show');
+
+    expect([...(await repo.getMovieDetailsChecks()).keys()]).toEqual(['Surviving Film']);
+    expect((await repo.getShowDetailsChecks()).has('Departed Show')).toBe(true);
+  });
+
   it('clearSeasonDetailsChecks forgets every season of exactly that show', async () => {
     const outcomes = [{ seasonNumber: 1, answered: true }, { seasonNumber: 2, answered: false }];
     await repo.recordSeasonDetailsChecks('Departed Show', outcomes);

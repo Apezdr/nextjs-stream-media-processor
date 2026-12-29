@@ -18,7 +18,8 @@
 // their content is made here.
 
 import { createCategoryLogger } from './logger.mjs';
-import { isSettled, sameDetails, timeOf } from './showDetailsRefresh.mjs';
+import { sameDetails, timeOf } from './detailsRefresh.mjs';
+import { isSettled } from './showDetailsRefresh.mjs';
 import { getEpisodeDetails, getSeasonDetails } from '../utils/tmdb.mjs';
 import { isUpdateAllowed } from '../utils/tmdbConfig.mjs';
 import { downloadEpisodeThumbnail } from '../utils/imageDownloader.mjs';

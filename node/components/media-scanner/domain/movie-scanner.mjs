@@ -32,6 +32,9 @@ import {
   removeMovie,
   markMediaAsMissingData,
   clearMissingMediaData,
+  getMovieDetailsChecks,
+  recordMovieDetailsCheck,
+  clearMovieDetailsCheck,
   getDatabaseInstance,
   RETRY_INTERVAL_HOURS
 } from '../data-access/scanner-repository.mjs';
@@ -39,6 +42,7 @@ import { generateMovieHashes, deleteHashesForMedia } from '../../../sqlite/metad
 import { getMovieByName } from '../../../sqliteDatabase.mjs';
 import { loadTmdbConfig, isUpdateAllowed, hasMetadataOverrideKey } from '../../../utils/tmdbConfig.mjs';
 import { isFrozenReason } from '../../../lib/metadataGenerator.mjs';
+import { refreshMovieDetails } from '../../../lib/movieDetailsRefresh.mjs';
 import { resolveCooldownAction } from './cooldown-policy.mjs';
 import { detectBackdropFocal } from '../../../utils/backdropFocalDetector.mjs';
 import {
@@ -52,6 +56,12 @@ import { locateCreditsSidecar, creditsNeedsReread, CREDITS_FILE_NAME } from './c
 import { recordUnseenMovieGapsOnce } from './unseen-gaps.mjs';
 
 const logger = createCategoryLogger('movie-scanner');
+
+// How many films one scan may ask TMDB about with nothing on disk calling for
+// it (refreshDetailsIfDue). A few dozen a day come due, so what this number
+// sets is how soon a library gets its first pass: 900 films in under five
+// hours of scans.
+const DETAILS_REFRESHES_PER_SCAN = 10;
 
 /**
  * Parse the stored `urls` column, which may be a JSON string or already an
@@ -465,6 +475,13 @@ export async function scanMovies(db, dirPath, prefixPath, basePath, langMap, cur
   let started = 0;
   let reprocessed = 0;
 
+  // When TMDB was last asked about each film's details, and how many more
+  // films this scan may ask about. One film at a time, so that the count and
+  // the stop at the first failure hold with several films in progress.
+  const detailsChecks = await getMovieDetailsChecks();
+  const detailsLimit = pLimit(1);
+  let detailsRefreshesLeft = DETAILS_REFRESHES_PER_SCAN;
+
   await Promise.all(
     dirs.map((dir, index) => movieLimit(async () => {
       // Debug: one line per title per scan was ~99% of the prod log (DEBUG is on
@@ -508,6 +525,7 @@ export async function scanMovies(db, dirPath, prefixPath, basePath, langMap, cur
       // `empty` wait for the edit that fixes them, which moves the hash.)
       // Converges when the file reads: the save stores the new value.
       let needCreditsReread = false;
+      let detailsRefresh = null;
       if (!dirHashChanged && existingMovie) {
         needInfoRegeneration = await needsInfoRegeneration(files, dirPath, dirName, currentVersion);
         needMetadataBackfill =
@@ -515,8 +533,24 @@ export async function scanMovies(db, dirPath, prefixPath, basePath, langMap, cur
         needCreditsReread = creditsNeedsReread(existingMovie.credits);
 
         if (!needInfoRegeneration && !needMetadataBackfill && !needPayloadRefresh && !needCreditsReread) {
-          logger.debug(`No changes detected in ${dirName}, skipping processing.`);
-          return;
+          // Nothing on disk says so, but TMDB may know more about this film than
+          // it did. The first failure ends it for this scan: with TMDB down
+          // every film would wait out its retries in turn.
+          detailsRefresh = await detailsLimit(async () => {
+            if (detailsRefreshesLeft === 0) return null;
+            const outcome = await refreshDetailsIfDue({
+              movieName: dirName, moviePath: fullDirPath, metadata: existingMovie.metadata, check: detailsChecks.get(dirName), now,
+            });
+            if (outcome?.attempted) detailsRefreshesLeft = outcome.answered ? detailsRefreshesLeft - 1 : 0;
+            return outcome;
+          });
+          if (!detailsRefresh?.changed) {
+            logger.debug(`No changes detected in ${dirName}, skipping processing.`);
+            return;
+          }
+          // metadata.json was rewritten: the film is stored again in this pass,
+          // so the frontend's next sync has it.
+          logger.info(`Processing ${dirName} to store its refreshed details`);
         } else if (needPayloadRefresh) {
           logger.info(
             `media pivot: reprocessing ${dirName} for payload signature ` +
@@ -710,10 +744,11 @@ export async function scanMovies(db, dirPath, prefixPath, basePath, langMap, cur
         (missingMetadata && metadataGateAllowsRetry && (updateAllowed || hasOverrides));
 
       // Raw pre-override TMDB payload (G-5), carried opaquely from the
-      // generator's result to saveMovie. Stays null when no download ran or
-      // when the generator performed no genuine fetch (frozen / up-to-date /
-      // error) — the upsert then preserves the previously stored value.
-      let pristineMetadata = null;
+      // generator's result (or the details refresh above) to saveMovie. Stays
+      // null when no download ran or when the generator performed no genuine
+      // fetch (frozen / up-to-date / error) — the upsert then preserves the
+      // previously stored value.
+      let pristineMetadata = detailsRefresh?.pristineMetadata ?? null;
 
       // Per-kind image source-URL provenance updates (I-3), carried opaquely
       // from the generator's result to saveMovie. Null (whole object or per
@@ -758,7 +793,7 @@ export async function scanMovies(db, dirPath, prefixPath, basePath, langMap, cur
         // Opaque pass-through (§4.1): the scanner never parses this payload —
         // schema awareness stays in MetadataGenerator. Non-null only when the
         // generator's genuine-fetch branch ran this invocation.
-        pristineMetadata = downloadResult?.pristineMetadata ?? null;
+        pristineMetadata = downloadResult?.pristineMetadata ?? pristineMetadata;
 
         // Opaque pass-through too (I-3): per-kind download provenance the
         // generator decided this invocation. The scanner never inspects the
@@ -949,14 +984,35 @@ export async function scanMovies(db, dirPath, prefixPath, basePath, langMap, cur
   );
 
   // Remove movies from the database that no longer exist in the file system.
-  // Cascade (R-4 + F-3, Branch 5): clear the cooldown row and the stored
-  // metadata hash too — a same-named movie re-added later must start clean,
-  // not inherit its predecessor's retry timestamp or serve its frozen hash.
+  // Cascade (R-4 + F-3, Branch 5): clear the cooldown row, the record of when
+  // TMDB was last asked about it and the stored metadata hash too — a
+  // same-named movie re-added later must start clean, not inherit its
+  // predecessor's retry timestamp or serve its frozen hash.
   for (const movieName of existingMovieNames) {
     await removeMovie(movieName);
     await clearMissingMediaData(movieName);
+    await clearMovieDetailsCheck(movieName);
     await deleteHashesForMedia(db, 'movies', movieName);
   }
 
   return { titles: total, reprocessed };
+}
+
+/**
+ * Bring one film's details up to date when that is due, and record the attempt.
+ * What "due" means, and all reading of the details, is refreshMovieDetails'; it
+ * also holds the `update_metadata` freeze.
+ *
+ * @returns {Promise<Object|null>} refreshMovieDetails' outcome, or null when the
+ *   check itself broke: that costs this film its check, never the scan.
+ */
+async function refreshDetailsIfDue({ movieName, ...opts }) {
+  try {
+    const outcome = await refreshMovieDetails({ movieName, ...opts });
+    if (outcome.attempted) await recordMovieDetailsCheck(movieName, outcome);
+    return outcome;
+  } catch (err) {
+    logger.warn(`Film details check failed for ${movieName}: ${err.message}`);
+    return null;
+  }
 }

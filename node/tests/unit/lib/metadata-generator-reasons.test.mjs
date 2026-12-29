@@ -230,7 +230,7 @@ describe('B-1: scanner-triggered fetches never request embedded blurhash', () =>
     const result = await generator.generateForMovie('Blurhash Movie (2020)');
 
     expect(result.success).toBe(true);
-    expect(fetchComprehensiveMediaDetails).toHaveBeenCalledWith('Blurhash Movie (2020)', 'movie', null, false);
+    expect(fetchComprehensiveMediaDetails).toHaveBeenCalledWith('Blurhash Movie (2020)', 'movie', null, false, expect.anything());
     // The consumed pipeline — sidecar .blurhash files via downloadMediaImages —
     // stays governed by the config flag.
     expect(downloadMediaImages).toHaveBeenCalledWith(
@@ -281,6 +281,22 @@ describe('how old a stored TMDB reply the generator may use', () => {
     await (await makeGenerator()).generateForShow('Unpinned Show');
 
     expect(fetchComprehensiveMediaDetails).toHaveBeenCalledWith('Unpinned Show', 'tv', null, false, { maxAgeHours: 24 });
+  });
+
+  it.each([
+    ['a pinned film, on an ordinary refetch', { tmdb_id: 97 }, false, 97, 24],
+    ['a pinned film, on a forceRefresh', { tmdb_id: 97 }, true, 97, 0],
+    ['a film with no pinned id', {}, false, null, 24],
+  ])('%s', async (label, config, forceRefresh, id, maxAgeHours) => {
+    const dir = join(baseDir, 'movies', label);
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(join(dir, 'tmdb.config'), JSON.stringify(config));
+    fetchComprehensiveMediaDetails.mockResolvedValue({ id: 97, title: label });
+
+    const generator = await MetadataGenerator.create({ basePath: baseDir, forceRefresh, generateBlurhash: false });
+    await generator.generateForMovie(label);
+
+    expect(fetchComprehensiveMediaDetails).toHaveBeenCalledWith(label, 'movie', id, false, { maxAgeHours });
   });
 });
 
