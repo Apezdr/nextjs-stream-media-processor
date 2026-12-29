@@ -4,7 +4,7 @@ import { join, dirname } from 'path';
 import { createCategoryLogger } from '../lib/logger.mjs';
 import { authenticateUser, requireAdmin } from '../middleware/auth.mjs';
 import { fileExists, findVideoFile, stripVideoExtension, findSeasonFolder, safeJoin, PathTraversalError } from '../utils/utils.mjs';
-import { loadTmdbConfig, saveTmdbConfig, getTmdbConfigFilePath, stampProvenanceForOperatorWrite } from '../utils/tmdbConfig.mjs';
+import { loadTmdbConfig, saveTmdbConfig, getTmdbConfigFilePath, stampProvenanceForOperatorWrite, InvalidTmdbConfigError } from '../utils/tmdbConfig.mjs';
 import { getLanguageCode } from '../utils/languageMap.mjs';
 
 const logger = createCategoryLogger('admin-routes');
@@ -279,6 +279,9 @@ router.put('/metadata/config', authenticateUser, requireAdmin, async (req, res) 
         if (error instanceof PathTraversalError) {
             logger.warn(`Rejected path traversal attempt from user ${req.user?.id}: ${error.message}`);
             return res.status(400).json({ error: 'Invalid mediaName: path traversal not allowed' });
+        }
+        if (error instanceof InvalidTmdbConfigError) {
+            return res.status(400).json({ error: error.message });
         }
         logger.error(`Error updating TMDB config: ${error.message}`);
         return res.status(500).json({

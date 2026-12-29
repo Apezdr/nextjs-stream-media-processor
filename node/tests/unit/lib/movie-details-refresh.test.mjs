@@ -80,7 +80,7 @@ describe('refreshMovieDetails', () => {
 
     const outcome = await refresh();
 
-    expect(fetchComprehensiveMediaDetails).toHaveBeenCalledWith('Film (1999)', 'movie', 7, false, { maxAgeHours: 0 });
+    expect(fetchComprehensiveMediaDetails).toHaveBeenCalledWith('Film (1999)', 'movie', 7, false, { maxAgeHours: 0, seasonLinks: [] });
     expect(outcome).toMatchObject({ attempted: true, answered: true, changed: true });
     expect(JSON.parse(outcome.pristineMetadata)).toMatchObject({ title: 'Film', cast: { length: 3 } });
     expect(await readDetails()).toMatchObject({ title: 'My Title', cast: { length: 3 } });

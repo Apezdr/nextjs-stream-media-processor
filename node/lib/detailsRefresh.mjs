@@ -6,7 +6,7 @@
 // movieDetailsRefresh.mjs, and seasonDetailsRefresh.mjs for episodes.
 
 import { fetchComprehensiveMediaDetails } from '../utils/tmdb.mjs';
-import { applyMetadataOverrides, isUpdateAllowed } from '../utils/tmdbConfig.mjs';
+import { applyMetadataOverrides, getSeasonLinks, isUpdateAllowed } from '../utils/tmdbConfig.mjs';
 import { getMetadataFilePath, writeMetadataFile } from '../utils/fileUtils.mjs';
 
 /**
@@ -74,7 +74,9 @@ export async function refreshDetails({ mediaType, name, dir, tmdbConfig, details
 
   const logMeta = { 'media.name': name, 'media.type': mediaType };
   try {
-    const fetched = await fetchComprehensiveMediaDetails(name, mediaType, tmdbConfig.tmdb_id, false, { maxAgeHours: 0 });
+    const fetched = await fetchComprehensiveMediaDetails(name, mediaType, tmdbConfig.tmdb_id, false, {
+      maxAgeHours: 0, seasonLinks: getSeasonLinks(tmdbConfig),
+    });
     const fresh = applyMetadataOverrides(fetched, tmdbConfig);
     if (sameDetails(fresh, details)) return { ...NOT_ATTEMPTED, attempted: true, answered: true };
 
@@ -91,7 +93,7 @@ export async function refreshDetails({ mediaType, name, dir, tmdbConfig, details
     const answered = error.status === 404;
     logger.warn(
       answered
-        ? `TMDB no longer has the entry ${name} is matched to (${tmdbConfig.tmdb_id})`
+        ? `TMDB no longer has the entry ${name} is matched to (${error.entry ?? tmdbConfig.tmdb_id})`
         : `Could not refresh the details of ${name}: ${error.message}`,
       logMeta
     );

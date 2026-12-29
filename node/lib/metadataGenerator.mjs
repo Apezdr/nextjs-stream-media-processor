@@ -8,7 +8,9 @@ import {
   IDENTITY_SOURCE_AUTO,
   isUpdateAllowed,
   applyMetadataOverrides,
-  getMetadataOverrides
+  getMetadataOverrides,
+  getSeasonLinks,
+  resolveSeasonSource
 } from '../utils/tmdbConfig.mjs';
 import {
   readMetadataFile,
@@ -23,7 +25,7 @@ import {
 } from '../utils/fileUtils.mjs';
 import { getLastModifiedTime } from '../utils/utils.mjs';
 import { DETAILS_MAX_AGE_HOURS } from './detailsRefresh.mjs';
-import { SEASON_LIST_MAX_AGE_HOURS, refreshEpisode } from './seasonDetailsRefresh.mjs';
+import { SEASON_LIST_MAX_AGE_HOURS, fetchEpisode, fetchSeason, refreshEpisode } from './seasonDetailsRefresh.mjs';
 import {
   downloadMediaImages,
   downloadSeasonPoster,
@@ -31,8 +33,6 @@ import {
 } from '../utils/imageDownloader.mjs';
 import {
   fetchComprehensiveMediaDetails,
-  getEpisodeDetails,
-  getSeasonDetails,
   TmdbNoMatchError
 } from '../utils/tmdb.mjs';
 import {
@@ -684,14 +684,17 @@ export class MetadataGenerator {
         // week to week while it runs: without a limit the refetch a new episode
         // sets off would write the old reply back. A forceRefresh takes no
         // stored reply at all.
-        const freshness = { maxAgeHours: this.config.forceRefresh ? 0 : DETAILS_MAX_AGE_HOURS };
+        const opts = {
+          maxAgeHours: this.config.forceRefresh ? 0 : DETAILS_MAX_AGE_HOURS,
+          seasonLinks: getSeasonLinks(tmdbConfig),
+        };
 
         if (tmdbConfig.tmdb_id) {
           // Use existing TMDB ID
-          tmdbData = await fetchComprehensiveMediaDetails(showName, 'tv', tmdbConfig.tmdb_id, false, freshness);
+          tmdbData = await fetchComprehensiveMediaDetails(showName, 'tv', tmdbConfig.tmdb_id, false, opts);
         } else {
           // Search for TMDB ID
-          tmdbData = await fetchComprehensiveMediaDetails(showName, 'tv', null, false, freshness);
+          tmdbData = await fetchComprehensiveMediaDetails(showName, 'tv', null, false, opts);
 
           // Update config with found TMDB ID. Stamped `auto`: a search result
           // is the one kind of pin an identity provider may later correct.
@@ -781,7 +784,7 @@ export class MetadataGenerator {
           } else {
             // Need to get TMDB ID to process seasons
             this.logger.info(`Show metadata up-to-date but need TMDB ID for ${showName}, fetching...`);
-            tmdbData = await fetchComprehensiveMediaDetails(showName, 'tv', null, false); // Don't generate blurhash for this lookup
+            tmdbData = await fetchComprehensiveMediaDetails(showName, 'tv', null, false, { seasonLinks: getSeasonLinks(tmdbConfig) }); // Don't generate blurhash for this lookup
             if (tmdbData.id) {
               await updateTmdbConfigWithId(configPath, tmdbData.id, showName, { source: IDENTITY_SOURCE_AUTO });
             }
@@ -813,7 +816,7 @@ export class MetadataGenerator {
       }
 
       // Always process seasons and episodes (even if show metadata is up-to-date)
-      const seasonResults = await this.processShowSeasons(showDir, tmdbData.id, transactionId, showName);
+      const seasonResults = await this.processShowSeasons(showDir, { ...tmdbConfig, tmdb_id: tmdbData.id }, transactionId, showName);
 
       // Roll up image outcomes across show-level images, every season poster,
       // and every episode thumbnail so the operator can see at a glance how
@@ -1062,11 +1065,11 @@ export class MetadataGenerator {
   /**
    * Process seasons and episodes for a TV show
    * @param {string} showDir - Show directory path
-   * @param {number} tmdbId - TMDB show ID
+   * @param {Object} tmdbConfig - The show's tmdb.config, with its id
    * @param {string} transactionId - Transaction ID for logging
    * @returns {Promise<Array>} Season processing results
    */
-  async processShowSeasons(showDir, tmdbId, transactionId, showName) {
+  async processShowSeasons(showDir, tmdbConfig, transactionId, showName) {
     try {
       const directories = await getDirectories(showDir);
       const seasonDirs = directories.filter(dir => dir.startsWith('Season '));
@@ -1082,7 +1085,8 @@ export class MetadataGenerator {
           if (isNaN(seasonNumber)) continue;
 
           const seasonPath = path.join(showDir, seasonDir);
-          const result = await this.processSeason(seasonPath, tmdbId, seasonNumber, transactionId, showName);
+          const source = resolveSeasonSource(tmdbConfig, seasonNumber);
+          const result = await this.processSeason(seasonPath, source, seasonNumber, transactionId, showName);
           seasonResults.push({ season: seasonNumber, ...result });
           
         } catch (error) {
@@ -1105,17 +1109,17 @@ export class MetadataGenerator {
   /**
    * Process individual season
    * @param {string} seasonPath - Season directory path
-   * @param {number} tmdbId - TMDB show ID
+   * @param {{tmdbId: number, tmdbSeason: number}} source - Where the season is on TMDB
    * @param {number} seasonNumber - Season number
    * @param {string} transactionId - Transaction ID for logging
    * @returns {Promise<Object>} Season processing result
    */
-  async processSeason(seasonPath, tmdbId, seasonNumber, transactionId, showName) {
+  async processSeason(seasonPath, source, seasonNumber, transactionId, showName) {
     try {
       this.logger.debug(`Processing Season ${seasonNumber}`, { transactionId, 'media.name': showName });
 
       // Get season details from TMDB
-      const seasonData = await this.getSeasonDetails(tmdbId, seasonNumber);
+      const seasonData = await this.getSeasonDetails(source, seasonNumber);
 
       // forceRefresh → drop any existing season poster first, so a new entity
       // that lacks one doesn't keep the previous id's poster.
@@ -1142,7 +1146,7 @@ export class MetadataGenerator {
       }
 
       // Process episodes
-      const episodeResults = await this.processSeasonEpisodes(seasonPath, tmdbId, seasonNumber, seasonData, transactionId, showName);
+      const episodeResults = await this.processSeasonEpisodes(seasonPath, source, seasonNumber, seasonData, transactionId, showName);
 
       return {
         success: true,
@@ -1164,19 +1168,19 @@ export class MetadataGenerator {
 
   /**
    * Get season details from TMDB
-   * @param {number} tmdbId - TMDB show ID
+   * @param {{tmdbId: number, tmdbSeason: number}} source - Where the season is on TMDB
    * @param {number} seasonNumber - Season number
    * @returns {Promise<Object>} Season data
    */
-  async getSeasonDetails(tmdbId, seasonNumber) {
+  async getSeasonDetails(source, seasonNumber) {
     try {
       // An older list may lack the episode that brought us here. A forceRefresh
       // takes no stored one.
-      return await getSeasonDetails(tmdbId, seasonNumber, {
+      return await fetchSeason(source, seasonNumber, {
         maxAgeHours: this.config.forceRefresh ? 0 : SEASON_LIST_MAX_AGE_HOURS
       });
     } catch (error) {
-      this.logger.warn(`Failed to get season ${seasonNumber} details for show ${tmdbId}: ${error.message}`);
+      this.logger.warn(`Failed to get season ${seasonNumber} details (TMDB series ${source.tmdbId}, season ${source.tmdbSeason}): ${error.message}`);
       return null;
     }
   }
@@ -1184,13 +1188,13 @@ export class MetadataGenerator {
   /**
    * Process episodes in a season
    * @param {string} seasonPath - Season directory path
-   * @param {number} tmdbId - TMDB show ID
+   * @param {{tmdbId: number, tmdbSeason: number}} source - Where the season is on TMDB
    * @param {number} seasonNumber - Season number
    * @param {Object} seasonData - Season data from TMDB
    * @param {string} transactionId - Transaction ID for logging
    * @returns {Promise<Array>} Episode processing results
    */
-  async processSeasonEpisodes(seasonPath, tmdbId, seasonNumber, seasonData, transactionId, showName) {
+  async processSeasonEpisodes(seasonPath, source, seasonNumber, seasonData, transactionId, showName) {
     try {
       const episodeResults = [];
 
@@ -1201,7 +1205,7 @@ export class MetadataGenerator {
       for (const episode of episodes.slice(0, 50)) { // Limit to prevent excessive API calls
         try {
           const episodeNumber = episode.episode_number;
-          const result = await this.processEpisode(seasonPath, tmdbId, seasonNumber, episodeNumber, episode, transactionId, showName);
+          const result = await this.processEpisode(seasonPath, source, seasonNumber, episodeNumber, episode, transactionId, showName);
           episodeResults.push({ episode: episodeNumber, ...result });
           
         } catch (error) {
@@ -1223,18 +1227,18 @@ export class MetadataGenerator {
   /**
    * Process individual episode
    * @param {string} seasonPath - Season directory path
-   * @param {number} tmdbId - TMDB show ID
+   * @param {{tmdbId: number, tmdbSeason: number}} source - Where the season is on TMDB
    * @param {number} seasonNumber - Season number
    * @param {number} episodeNumber - Episode number
    * @param {Object} episodeData - Episode data from season: its details in full
    * @param {string} transactionId - Transaction ID for logging
    * @returns {Promise<Object>} Episode processing result
    */
-  async processEpisode(seasonPath, tmdbId, seasonNumber, episodeNumber, episodeData, transactionId, showName) {
+  async processEpisode(seasonPath, source, seasonNumber, episodeNumber, episodeData, transactionId, showName) {
     try {
       if (!this.config.forceRefresh) {
         const { updated, picture } = await refreshEpisode({
-          tmdbId, seasonNumber, episodeNumber, seasonPath, listed: episodeData, showName,
+          source, seasonNumber, episodeNumber, seasonPath, listed: episodeData, showName,
           generateBlurhash: this.config.generateBlurhash,
         });
         return {
@@ -1249,7 +1253,7 @@ export class MetadataGenerator {
       // forceRefresh (tmdb.config edit / rescan): the files on disk may be
       // another entity's, so nothing is compared with them. Bypasses the TMDB
       // response cache so the rewrite reflects TMDB's current state.
-      const detailedEpisodeData = await getEpisodeDetails(tmdbId, seasonNumber, episodeNumber, { forceRefresh: true });
+      const detailedEpisodeData = await fetchEpisode(source, seasonNumber, episodeNumber);
 
       // Write episode metadata
       await writeMetadataFile(getEpisodeMetadataPath(seasonPath, episodeNumber), detailedEpisodeData);
@@ -1436,7 +1440,7 @@ export class MetadataGenerator {
  * does NOT touch full-show generation or the comparison with the season list.
  * See plans/AIR_DATE_AWARE_EPISODE_BACKFILL.md.
  *
- * @param {number} tmdbId - TMDB show id
+ * @param {Object} tmdbConfig - the show's tmdb.config, with its id
  * @param {Array<{seasonNumber:number, episodeNumber:number, seasonPath:string, lastAttempt?:string|null}>} candidates
  * @param {Object} [opts]
  * @param {Date} [opts.now=new Date()] - evaluation time for the due-gate
@@ -1447,7 +1451,7 @@ export class MetadataGenerator {
  *   `attempted` = a fetch ran (scanner should stamp the cooldown when nothing was written);
  *   `expired` = past the give-up window, backfill will never retry (scanner should prune the cooldown row).
  */
-export async function refreshMissingEpisodes(tmdbId, candidates, opts = {}) {
+export async function refreshMissingEpisodes(tmdbConfig, candidates, opts = {}) {
   const { now = new Date(), generateBlurhash = true, showName = null } = opts;
   const results = [];
 
@@ -1491,7 +1495,7 @@ export async function refreshMissingEpisodes(tmdbId, candidates, opts = {}) {
       // Due → fetch. forceRefresh bypasses the TMDB response cache — without it
       // the backfill re-reads the same cached (sparse) response that produced the
       // thin file, never seeing TMDB's fill-in. Write only on a non-sparse result.
-      const detailed = await getEpisodeDetails(tmdbId, seasonNumber, episodeNumber, { forceRefresh: true });
+      const detailed = await fetchEpisode(resolveSeasonSource(tmdbConfig, seasonNumber), seasonNumber, episodeNumber);
       const fetchedAirDate = detailed?.air_date || airDate;
       if (isEpisodeMetadataSparse(detailed)) {
         results.push({ ...base, attempted: true, airDate: fetchedAirDate });

@@ -36,7 +36,7 @@ const twoGuests = { guest_stars: [...page(1).guest_stars, { id: 2, name: 'Second
 const store = (episode) => fs.writeFile(getEpisodeMetadataPath(seasonPath, episode.episode_number), JSON.stringify({ ...episode, last_updated: '2020-01-01' }));
 const storePicture = (episodeNumber) => fs.writeFile(getEpisodeThumbnailPath(seasonPath, episodeNumber), 'picture');
 const readStored = async (episodeNumber) => JSON.parse(await fs.readFile(getEpisodeMetadataPath(seasonPath, episodeNumber), 'utf8'));
-const refresh = (entry) => refreshEpisode({ tmdbId: 7, seasonNumber: 1, episodeNumber: entry.episode_number, seasonPath, listed: entry, showName: 'Show' });
+const refresh = (entry) => refreshEpisode({ source: { tmdbId: 7, tmdbSeason: 1 }, seasonNumber: 1, episodeNumber: entry.episode_number, seasonPath, listed: entry, showName: 'Show' });
 
 beforeEach(async () => {
   jest.resetAllMocks();
@@ -166,13 +166,31 @@ describe('refreshDueSeasons', () => {
   const upToDate = async () => { for (const n of [1, 2]) { await store(page(n)); await storePicture(n); } };
 
   it('counts what was written, and passes over an episode TMDB does not list', async () => {
-    await upToDate();
-    getSeasonDetails.mockImplementation(async (_, season) => ({ episodes: [listed(1), listed(2, season === 2 ? twoGuests : {})] }));
-    getEpisodeDetails.mockResolvedValue(page(2, twoGuests));
+    const inSeason2 = { season_number: 2 };
+    for (const n of [1, 2]) { await store(page(n, inSeason2)); await storePicture(n); }
+    getSeasonDetails.mockResolvedValue({ episodes: [listed(1, inSeason2), listed(2, { ...inSeason2, ...twoGuests })] });
+    getEpisodeDetails.mockResolvedValue(page(2, { ...inSeason2, ...twoGuests }));
     expect(await ask({ seasons: [{ seasonNumber: 2, seasonPath, episodeNumbers: [1, 2, 9] }] }))
       .toEqual([{ seasonNumber: 2, answered: true, written: 1 }]);
     expect(getSeasonDetails).toHaveBeenCalledWith(7, 2, { maxAgeHours: 24 });
     expect(getEpisodeDetails).toHaveBeenCalledTimes(1);
+  });
+
+  it('a linked season is asked for where its link says, and its files carry our number', async () => {
+    const tmdbConfig = { tmdb_id: 7, seasons: { 3: { tmdb_id: 33, season: 1 } } };
+    getSeasonDetails.mockResolvedValue({ episodes: [listed(1), listed(2)] });
+    getEpisodeDetails.mockImplementation(async (id, season, episode) => page(episode));
+
+    expect(await ask({ tmdbConfig, limit: 1 })).toEqual([{ seasonNumber: 3, answered: true, written: 2 }]);
+    expect(getSeasonDetails).toHaveBeenCalledWith(33, 1, { maxAgeHours: 24 });
+    expect(getEpisodeDetails.mock.calls.map((call) => call.slice(0, 3))).toEqual([[33, 1, 1], [33, 1, 2]]);
+    expect((await readStored(2)).season_number).toBe(3);
+
+    // What was written is what the next check compares with.
+    await storePicture(1);
+    await storePicture(2);
+    expect(await ask({ tmdbConfig, limit: 1 })).toEqual([{ seasonNumber: 3, answered: true, written: 0 }]);
+    expect(getEpisodeDetails).toHaveBeenCalledTimes(2);
   });
 
   it('a season TMDB does not have is answered, with nothing to write', async () => {
