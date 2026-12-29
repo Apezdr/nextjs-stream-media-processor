@@ -213,7 +213,7 @@ describe('G-3: up-to-date branch adopts the id from metadata.json', () => {
 
     expect(result.success).toBe(true);
     expect(fetchComprehensiveMediaDetails).toHaveBeenCalledTimes(1);
-    expect(fetchComprehensiveMediaDetails).toHaveBeenCalledWith('Fresh Show No Id', 'tv', null, false);
+    expect(fetchComprehensiveMediaDetails).toHaveBeenCalledWith('Fresh Show No Id', 'tv', null, false, { seasonLinks: [] });
     // The corner fetch is genuine → pristine payload captured (G-5).
     expect(result.pristineMetadata).toBe(JSON.stringify({ id: 777, name: 'Fresh Show No Id' }));
     const config = JSON.parse(await fs.readFile(join(dir, 'tmdb.config'), 'utf8'));
@@ -270,7 +270,7 @@ describe('how old a stored TMDB reply the generator may use', () => {
     const generator = await MetadataGenerator.create({ basePath: baseDir, forceRefresh, generateBlurhash: false });
     await generator.generateForShow(name);
 
-    expect(fetchComprehensiveMediaDetails).toHaveBeenCalledWith(name, 'tv', 99, false, { maxAgeHours });
+    expect(fetchComprehensiveMediaDetails).toHaveBeenCalledWith(name, 'tv', 99, false, { maxAgeHours, seasonLinks: [] });
     expect(getSeasonDetails).toHaveBeenCalledWith(99, 2, { maxAgeHours });
   });
 
@@ -280,7 +280,7 @@ describe('how old a stored TMDB reply the generator may use', () => {
 
     await (await makeGenerator()).generateForShow('Unpinned Show');
 
-    expect(fetchComprehensiveMediaDetails).toHaveBeenCalledWith('Unpinned Show', 'tv', null, false, { maxAgeHours: 24 });
+    expect(fetchComprehensiveMediaDetails).toHaveBeenCalledWith('Unpinned Show', 'tv', null, false, { maxAgeHours: 24, seasonLinks: [] });
   });
 
   it.each([
@@ -315,7 +315,7 @@ describe('refreshMissingEpisodes expired signal', () => {
   it('flags an episode past the give-up window as expired without fetching', async () => {
     await writeEpisode(1, { air_date: daysAgo(200) }); // sparse + long past window
 
-    const [outcome] = await refreshMissingEpisodes(123, [
+    const [outcome] = await refreshMissingEpisodes({ tmdb_id: 123 }, [
       { seasonNumber: 1, episodeNumber: 1, seasonPath, lastAttempt: null },
     ]);
 
@@ -327,7 +327,7 @@ describe('refreshMissingEpisodes expired signal', () => {
   it('expired wins even when a cooldown row exists (row can be pruned)', async () => {
     await writeEpisode(2, { air_date: daysAgo(120) });
 
-    const [outcome] = await refreshMissingEpisodes(123, [
+    const [outcome] = await refreshMissingEpisodes({ tmdb_id: 123 }, [
       { seasonNumber: 1, episodeNumber: 2, seasonPath, lastAttempt: new Date().toISOString() },
     ]);
 
@@ -338,7 +338,7 @@ describe('refreshMissingEpisodes expired signal', () => {
   it('does not flag a TBA episode (no air_date) as expired', async () => {
     await writeEpisode(3, { overview: 'thin, no air date' });
 
-    const [outcome] = await refreshMissingEpisodes(123, [
+    const [outcome] = await refreshMissingEpisodes({ tmdb_id: 123 }, [
       { seasonNumber: 1, episodeNumber: 3, seasonPath, lastAttempt: null },
     ]);
 
@@ -349,7 +349,7 @@ describe('refreshMissingEpisodes expired signal', () => {
     await writeEpisode(4, { air_date: daysAgo(10) });
     getEpisodeDetails.mockResolvedValue({ air_date: daysAgo(10) }); // still sparse
 
-    const [outcome] = await refreshMissingEpisodes(123, [
+    const [outcome] = await refreshMissingEpisodes({ tmdb_id: 123 }, [
       { seasonNumber: 1, episodeNumber: 4, seasonPath, lastAttempt: null },
     ]);
 
@@ -366,7 +366,7 @@ describe('refreshMissingEpisodes expired signal', () => {
       air_date: daysAgo(10),
     });
 
-    const [outcome] = await refreshMissingEpisodes(123, [
+    const [outcome] = await refreshMissingEpisodes({ tmdb_id: 123 }, [
       { seasonNumber: 1, episodeNumber: 5, seasonPath, lastAttempt: null },
     ]);
 
@@ -377,7 +377,7 @@ describe('refreshMissingEpisodes expired signal', () => {
   describe('an episode with complete details and no picture', () => {
     const complete = { name: 'Done', overview: 'Complete already', still_path: '/done.jpg', air_date: daysAgo(200) };
     const ask = (lastAttempt = null) =>
-      refreshMissingEpisodes(123, [{ seasonNumber: 1, episodeNumber: 6, seasonPath, lastAttempt }]);
+      refreshMissingEpisodes({ tmdb_id: 123 }, [{ seasonNumber: 1, episodeNumber: 6, seasonPath, lastAttempt }]);
     beforeEach(() => writeEpisode(6, complete));
 
     it('gets the picture its details name, however long ago it aired', async () => {

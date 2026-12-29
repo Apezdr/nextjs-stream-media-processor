@@ -915,7 +915,7 @@ export async function scanTVShows(db, dirPath, prefixPath, basePath, langMap, is
       try {
         tmdbConfig = await loadTmdbConfig(tmdbConfigPath);
       } catch (err) {
-        logger.warn(`Unparseable tmdb.config for ${showName}, treating as frozen this pass: ${err.message}`);
+        logger.warn(`Unusable tmdb.config for ${showName}, treating as frozen this pass: ${err.message}`);
         tmdbConfig = { update_metadata: false, backdrop_focal: null };
       }
       const updateAllowed = isUpdateAllowed(tmdbConfig);
@@ -1048,7 +1048,7 @@ export async function scanTVShows(db, dirPath, prefixPath, basePath, langMap, is
             if (dbShow?.seasons) {
               // tmdb.config content + updateAllowed are hoisted once per show
               // (top of the iteration) — reuse them, zero new I/O here.
-              episodesWritten += await backfillMissingEpisodes(showName, showPath, tmdbId, dbShow.seasons, new Date(), updateAllowed);
+              episodesWritten += await backfillMissingEpisodes(showName, showPath, { ...tmdbConfig, tmdb_id: tmdbId }, dbShow.seasons, new Date(), updateAllowed);
 
               // Complete episodes may be out of date too. Same limits as the
               // details check above, for the same reasons.
@@ -1431,7 +1431,7 @@ export async function scanTVShows(db, dirPath, prefixPath, basePath, langMap, is
         if (tmdbId) {
           // updateAllowed is hoisted once per show — same update_metadata gate
           // the generator itself enforces in generateForShow.
-          await backfillMissingEpisodes(showName, showPath, tmdbId, sortedSeasons, new Date(), updateAllowed);
+          await backfillMissingEpisodes(showName, showPath, { ...tmdbConfig, tmdb_id: tmdbId }, sortedSeasons, new Date(), updateAllowed);
         }
       } catch (err) {
         logger.warn(`Episode metadata backfill skipped for ${showName}: ${err.message}`);
@@ -1544,7 +1544,7 @@ async function refreshSeasonsIfDue({ showName, showPath, seasons, ...opts }) {
  *
  * @param {string} showName
  * @param {string} showPath - absolute path to the show directory
- * @param {number} tmdbId
+ * @param {Object} tmdbConfig - the show's tmdb.config, with its id
  * @param {Object} seasons  - the built sortedSeasons (seasonName -> seasonData)
  * @param {Date}   now
  * @param {boolean} [updateAllowed=false] - `isUpdateAllowed(tmdbConfig)` for this
@@ -1555,8 +1555,8 @@ async function refreshSeasonsIfDue({ showName, showPath, seasons, ...opts }) {
  *   side channel. Defaults to `false` (fail closed): a future call site that
  *   forgets to pass it gets no backfill rather than reproducing this bug.
  */
-async function backfillMissingEpisodes(showName, showPath, tmdbId, seasons, now, updateAllowed = false) {
-  if (!tmdbId || !updateAllowed) return 0;
+async function backfillMissingEpisodes(showName, showPath, tmdbConfig, seasons, now, updateAllowed = false) {
+  if (!updateAllowed) return 0;
 
   // 1. Zero-I/O pre-filter from presence flags already on episodeData.
   const candidates = [];
@@ -1577,7 +1577,7 @@ async function backfillMissingEpisodes(showName, showPath, tmdbId, seasons, now,
     c.lastAttempt = lastAttemptOf.get(`${c.seasonNumber}|${c.episodeNumber}`) ?? null;
   }
 
-  const outcomes = await refreshMissingEpisodes(tmdbId, candidates, { now, showName });
+  const outcomes = await refreshMissingEpisodes(tmdbConfig, candidates, { now, showName });
 
   // 3. Persist the cooldown purely from the generator's outcomes (no schema here).
   //    A fresh WRITE (details or picture) resolves the episode → clear any

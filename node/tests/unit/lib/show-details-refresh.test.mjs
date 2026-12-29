@@ -13,6 +13,10 @@ import { randomUUID } from 'crypto';
 
 const fetchComprehensiveMediaDetails = jest.fn();
 jest.unstable_mockModule('../../../utils/tmdb.mjs', () => ({ fetchComprehensiveMediaDetails }));
+const warn = jest.fn();
+jest.unstable_mockModule('../../../lib/logger.mjs', () => ({
+  createCategoryLogger: () => ({ warn, info: jest.fn(), debug: jest.fn(), error: jest.fn() }),
+}));
 
 const { isShowDetailsRefreshDue, refreshShowDetails } = await import('../../../lib/showDetailsRefresh.mjs');
 
@@ -77,12 +81,20 @@ describe('refreshShowDetails', () => {
 
     const outcome = await refresh();
 
-    expect(fetchComprehensiveMediaDetails).toHaveBeenCalledWith('Show', 'tv', 7, false, { maxAgeHours: 0 });
+    expect(fetchComprehensiveMediaDetails).toHaveBeenCalledWith('Show', 'tv', 7, false, { maxAgeHours: 0, seasonLinks: [] });
     expect(outcome).toMatchObject({ attempted: true, answered: true, changed: true });
     expect(JSON.parse(outcome.pristineMetadata).cast).toHaveLength(3);
     const written = await readFile();
     expect(written.cast.map((p) => p.id)).toEqual([1, 2, 3]);
     expect(Object.keys(written).filter((key) => key.startsWith('_'))).toEqual([]);
+  });
+
+  it('asks for the show with the seasons other entries describe', async () => {
+    fetchComprehensiveMediaDetails.mockResolvedValue(answer());
+    await refresh({ tmdbConfig: { tmdb_id: 7, seasons: { 3: { tmdb_id: 33, season: 1 } } } });
+    expect(fetchComprehensiveMediaDetails).toHaveBeenCalledWith('Show', 'tv', 7, false, {
+      maxAgeHours: 0, seasonLinks: [{ seasonNumber: 3, tmdbId: 33, tmdbSeason: 1 }],
+    });
   });
 
   it('leaves the file alone when only the figures that drift daily moved', async () => {
@@ -123,6 +135,13 @@ describe('refreshShowDetails', () => {
     fetchComprehensiveMediaDetails.mockRejectedValue(Object.assign(new Error('TMDB API request failed'), { status: 404 }));
     expect(await refresh()).toMatchObject({ attempted: true, answered: true, changed: false });
     expect(await readFile()).toEqual(stored);
+  });
+
+  it('the entry a linked season came from is named when that is the one removed', async () => {
+    const gone = Object.assign(new Error('gone'), { status: 404, entry: '33 season 1' });
+    fetchComprehensiveMediaDetails.mockRejectedValue(gone);
+    expect(await refresh()).toMatchObject({ answered: true, changed: false });
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('(33 season 1)'), expect.anything());
   });
 
   it.each([

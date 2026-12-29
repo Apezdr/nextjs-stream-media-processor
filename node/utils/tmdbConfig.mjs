@@ -29,6 +29,17 @@ export const UNSOURCED_PIN_TREATMENTS = Object.freeze([IDENTITY_SOURCE_MANUAL, I
 
 const SOURCE_TOKEN = /^[a-z][a-z0-9_-]{0,31}$/;
 
+/** A tmdb.config that parses and still cannot be acted on. */
+export class InvalidTmdbConfigError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'InvalidTmdbConfigError';
+  }
+}
+
+const SEASON_LINK_KEYS = new Set(['tmdb_id', 'season', 'name']);
+const isPlainObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+
 /**
  * Load TMDB configuration from tmdb.config file
  * Provides fallback for missing files and handles JSON parsing errors gracefully
@@ -303,9 +314,34 @@ export function stampProvenanceForOperatorWrite(previousConfig, nextConfig) {
 }
 
 /**
+ * Check `seasons`, the season links. The one field that is refused rather than
+ * dropped when it is wrong: a season whose link went missing would be filled
+ * from the show's own entry, which is another story's. Unknown keys are refused
+ * too, so a misspelt one is not silently without effect.
+ *
+ * @param {*} seasons
+ * @throws {InvalidTmdbConfigError}
+ */
+function assertSeasonLinks(seasons) {
+  const refuse = (problem) => { throw new InvalidTmdbConfigError(`Invalid seasons in TMDB config: ${problem}`); };
+  if (!isPlainObject(seasons)) refuse('expected an object with a key per season');
+
+  for (const [seasonNumber, link] of Object.entries(seasons)) {
+    if (!/^(0|[1-9]\d*)$/.test(seasonNumber)) refuse(`"${seasonNumber}" is not a season number`);
+    if (!isPlainObject(link)) refuse(`season ${seasonNumber} is not an object`);
+    const unknown = Object.keys(link).filter((key) => !SEASON_LINK_KEYS.has(key));
+    if (unknown.length > 0) refuse(`season ${seasonNumber} has an unknown key: ${unknown.join(', ')}`);
+    if (!Number.isInteger(link.tmdb_id) || link.tmdb_id <= 0) refuse(`season ${seasonNumber} needs a tmdb_id`);
+    if (!Number.isInteger(link.season) || link.season < 0) refuse(`season ${seasonNumber} needs the season it is in TMDB series ${link.tmdb_id}`);
+    if (link.name !== undefined && (typeof link.name !== 'string' || !link.name.trim())) refuse(`season ${seasonNumber} has an empty name`);
+  }
+}
+
+/**
  * Validate TMDB configuration object and apply defaults
  * @param {Object} config - Configuration to validate
  * @returns {Object} Validated configuration with defaults applied
+ * @throws {InvalidTmdbConfigError} When its season links cannot be used
  */
 export function validateTmdbConfig(config) {
   if (!config || typeof config !== 'object') {
@@ -351,6 +387,8 @@ export function validateTmdbConfig(config) {
     logger.warn(`Invalid backdrop_focal value: ${validated.backdrop_focal}, defaulting to null`);
     validated.backdrop_focal = null;
   }
+
+  if (validated.seasons !== undefined) assertSeasonLinks(validated.seasons);
   
   return validated;
 }
@@ -374,6 +412,43 @@ function createDefaultConfig() {
  */
 export function isUpdateAllowed(config) {
   return config.update_metadata !== false; // Default to true if not specified
+}
+
+/**
+ * The seasons of a show that another TMDB entry describes, by season number.
+ *
+ * `seasons` is keyed by the season as this library numbers it, the folder's
+ * number, and says where on TMDB that season is:
+ *
+ *   "seasons": { "3": { "tmdb_id": 33, "season": 1, "name": "Salt and Ash" } }
+ *
+ * `name` is optional; without it the season takes its name from TMDB.
+ *
+ * @param {Object} config - TMDB configuration object
+ * @returns {Array<{seasonNumber: number, tmdbId: number, tmdbSeason: number, name?: string}>}
+ */
+export function getSeasonLinks(config) {
+  return Object.entries(config.seasons ?? {})
+    .map(([seasonNumber, link]) => ({
+      seasonNumber: Number(seasonNumber), tmdbId: link.tmdb_id, tmdbSeason: link.season, name: link.name,
+    }))
+    .sort((a, b) => a.seasonNumber - b.seasonNumber);
+}
+
+/**
+ * Where on TMDB one season of a show is: where its link says, or the season of
+ * the same number in the show's own entry. Every request about a season or an
+ * episode goes by this.
+ *
+ * @param {Object} config - TMDB configuration object
+ * @param {number} seasonNumber - The season as this library numbers it
+ * @returns {{tmdbId: number, tmdbSeason: number}}
+ */
+export function resolveSeasonSource(config, seasonNumber) {
+  const link = config.seasons?.[seasonNumber];
+  return link
+    ? { tmdbId: link.tmdb_id, tmdbSeason: link.season }
+    : { tmdbId: config.tmdb_id, tmdbSeason: seasonNumber };
 }
 
 /**

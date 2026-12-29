@@ -21,7 +21,7 @@ import { createCategoryLogger } from './logger.mjs';
 import { sameDetails, timeOf } from './detailsRefresh.mjs';
 import { isSettled } from './showDetailsRefresh.mjs';
 import { getEpisodeDetails, getSeasonDetails } from '../utils/tmdb.mjs';
-import { isUpdateAllowed } from '../utils/tmdbConfig.mjs';
+import { isUpdateAllowed, resolveSeasonSource } from '../utils/tmdbConfig.mjs';
 import { downloadEpisodeThumbnail } from '../utils/imageDownloader.mjs';
 import {
   getEpisodeMetadataPath,
@@ -43,6 +43,25 @@ export const SEASON_LIST_MAX_AGE_HOURS = 24;
 
 // The time between two checks of any other season.
 const OTHER_SEASONS_HOURS = 60 * 24;
+
+/**
+ * One season as TMDB lists it, numbered as this library numbers it. The two
+ * differ for a season another series describes (tmdbConfig.mjs, `seasons`).
+ *
+ * @param {{tmdbId: number, tmdbSeason: number}} source - where it is on TMDB
+ * @param {number} seasonNumber - the season here
+ * @param {{maxAgeHours?: number|null}} opts - See makeTmdbRequest
+ */
+export async function fetchSeason({ tmdbId, tmdbSeason }, seasonNumber, opts) {
+  const season = await getSeasonDetails(tmdbId, tmdbSeason, opts);
+  return { ...season, episodes: season.episodes?.map((episode) => ({ ...episode, season_number: seasonNumber })) };
+}
+
+/** One episode's own page, numbered the same way. Never a stored reply. */
+export async function fetchEpisode({ tmdbId, tmdbSeason }, seasonNumber, episodeNumber) {
+  const episode = await getEpisodeDetails(tmdbId, tmdbSeason, episodeNumber, { forceRefresh: true });
+  return episode && { ...episode, season_number: seasonNumber };
+}
 
 /**
  * The seasons to ask TMDB about now, newest first.
@@ -85,7 +104,7 @@ function matchesList(stored, { show_id: _showId, ...listed }, hasPicture) {
  * reported in `picture`, and refreshMissingEpisodes tries it again.
  *
  * @param {Object} opts
- * @param {number} opts.tmdbId - the show's id
+ * @param {{tmdbId: number, tmdbSeason: number}} opts.source - where the season is on TMDB
  * @param {number} opts.seasonNumber
  * @param {number} opts.episodeNumber
  * @param {string} opts.seasonPath
@@ -96,7 +115,7 @@ function matchesList(stored, { show_id: _showId, ...listed }, hasPicture) {
  *   file was written; `picture`: the download's result, when one was needed.
  */
 export async function refreshEpisode({
-  tmdbId, seasonNumber, episodeNumber, seasonPath, listed, showName, generateBlurhash = true,
+  source, seasonNumber, episodeNumber, seasonPath, listed, showName, generateBlurhash = true,
 }) {
   const file = getEpisodeMetadataPath(seasonPath, episodeNumber);
   // A file that cannot be read is replaced, as a missing one is.
@@ -109,7 +128,7 @@ export async function refreshEpisode({
     // Fetched, not copied from the list: the episode's page has the title and
     // description in the configured language. Past the stored reply, which is
     // where the outdated file came from.
-    details = await getEpisodeDetails(tmdbId, seasonNumber, episodeNumber, { forceRefresh: true });
+    details = await fetchEpisode(source, seasonNumber, episodeNumber);
     if (!stored || !sameDetails(details, stored)) {
       await writeMetadataFile(file, details);
       updated = true;
@@ -127,9 +146,9 @@ export async function refreshEpisode({
 }
 
 /** TMDB's list of one season's episodes; none when it has no such season, which is an answer. */
-async function listEpisodes(tmdbId, seasonNumber) {
+async function listEpisodes(source, seasonNumber) {
   try {
-    const season = await getSeasonDetails(tmdbId, seasonNumber, { maxAgeHours: SEASON_LIST_MAX_AGE_HOURS });
+    const season = await fetchSeason(source, seasonNumber, { maxAgeHours: SEASON_LIST_MAX_AGE_HOURS });
     return season.episodes ?? [];
   } catch (error) {
     if (error.status === 404) return [];
@@ -138,16 +157,16 @@ async function listEpisodes(tmdbId, seasonNumber) {
 }
 
 /** Compare one season's episodes with TMDB's list. Never throws. */
-async function refreshSeason({ showName, tmdbId, seasonNumber, seasonPath, episodeNumbers }) {
+async function refreshSeason({ showName, source, seasonNumber, seasonPath, episodeNumbers }) {
   const outcome = { seasonNumber, answered: false, written: 0 };
   const logMeta = { 'media.name': showName, 'media.type': 'tv', season: seasonNumber };
   try {
-    const listed = new Map((await listEpisodes(tmdbId, seasonNumber)).map((entry) => [entry.episode_number, entry]));
+    const listed = new Map((await listEpisodes(source, seasonNumber)).map((entry) => [entry.episode_number, entry]));
     for (const episodeNumber of episodeNumbers) {
       // An episode TMDB does not list has nothing to be compared with.
       if (!listed.has(episodeNumber)) continue;
       const { updated, picture } = await refreshEpisode({
-        tmdbId, seasonNumber, episodeNumber, seasonPath, listed: listed.get(episodeNumber), showName,
+        source, seasonNumber, episodeNumber, seasonPath, listed: listed.get(episodeNumber), showName,
       });
       if (updated || picture?.success) outcome.written++;
     }
@@ -190,7 +209,7 @@ export async function refreshDueSeasons({ showName, tmdbConfig, metadata, season
 
   const outcomes = [];
   for (const season of dueSeasons({ details, seasons, checks, now }).slice(0, limit)) {
-    const outcome = await refreshSeason({ showName, tmdbId: tmdbConfig.tmdb_id, ...season });
+    const outcome = await refreshSeason({ showName, source: resolveSeasonSource(tmdbConfig, season.seasonNumber), ...season });
     outcomes.push(outcome);
     if (!outcome.answered) break;
   }

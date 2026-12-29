@@ -7,6 +7,7 @@ import {
   enhanceTmdbResponseWithBlurhash,
   generateBlurhashCacheKey,
 } from "./tmdbBlurhash.mjs";
+import { addLinkedSeasons } from "./linkedSeasons.mjs";
 import {
   TmdbInvalidRequestError,
   TmdbNoMatchError,
@@ -768,6 +769,16 @@ export const getStructuredMediaCast = async (
 };
 
 /**
+ * Get the cast of one season, formatted as a show's is
+ * @param {string|number} showId - TMDB show ID
+ * @param {string|number} season - Season number
+ * @param {{maxAgeHours?: number|null}} opts - See makeTmdbRequest
+ * @returns {Promise<Array>} Formatted cast array, with each member's episodes in that season
+ */
+const getSeasonCast = async (showId, season, { maxAgeHours = null } = {}) =>
+  formatAggregateCast((await requestDetails(`/tv/${showId}/season/${season}/aggregate_credits`, { maxAgeHours })).cast);
+
+/**
  * Get videos/trailers for a movie or TV show
  * @param {string} type - 'movie' or 'tv'
  * @param {string|number} id - TMDB ID
@@ -1015,6 +1026,8 @@ export function pickSearchResultByYear(results, name, type) {
  * @param {boolean} includeBlurhash - Include blurhash data for images
  * @param {{maxAgeHours?: number|null}} opts - The oldest stored reply each of the
  *   detail requests may use (see makeTmdbRequest). The name search is not covered.
+ * @param {Array} [opts.seasonLinks] - TV: the seasons described by other series
+ *   (tmdbConfig.mjs, getSeasonLinks), put together with this one's (linkedSeasons.mjs)
  * @returns {Promise<Object>} Comprehensive media details
  */
 export const fetchComprehensiveMediaDetails = async (
@@ -1022,7 +1035,7 @@ export const fetchComprehensiveMediaDetails = async (
   type = "tv",
   tmdbId = null,
   includeBlurhash = false,
-  { maxAgeHours = null } = {},
+  { maxAgeHours = null, seasonLinks = [] } = {},
 ) => {
   let id = tmdbId;
 
@@ -1054,7 +1067,7 @@ export const fetchComprehensiveMediaDetails = async (
   ]);
 
   // Combine all data similar to Python script
-  return {
+  const combined = {
     ...details,
     ...castData, // Spread cast, recurring_cast (and guest_cast if present)
     trailer_url: videos.trailer_url,
@@ -1062,6 +1075,13 @@ export const fetchComprehensiveMediaDetails = async (
     rating: rating.rating,
     last_updated: new Date().toISOString(),
   };
+  if (seasonLinks.length === 0) return combined;
+
+  return addLinkedSeasons(combined, seasonLinks, {
+    getSeries: (seriesId) => getMediaDetails("tv", seriesId, false, { maxAgeHours }),
+    getSeasonCast: (seriesId, season) => getSeasonCast(seriesId, season, { maxAgeHours }),
+    classifyRole,
+  });
 };
 
 /**
