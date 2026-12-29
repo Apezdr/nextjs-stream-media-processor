@@ -301,13 +301,22 @@ export async function initializeSchema(dbType, db) {
       );
     `);
 
-    // When TMDB was last asked about a show's details with nothing on disk
-    // calling for it (lib/showDetailsRefresh.mjs). `last_attempt` paces the
-    // next try, whatever came back; `checked_at` is the last time TMDB
-    // answered, and stays put when an attempt fails.
+    // When TMDB was last asked about a show's or a film's details with nothing
+    // on disk calling for it (lib/showDetailsRefresh.mjs,
+    // lib/movieDetailsRefresh.mjs). `last_attempt` paces the next try, whatever
+    // came back; `checked_at` is the last time TMDB answered, and stays put
+    // when an attempt fails.
     await db.exec(`
       CREATE TABLE IF NOT EXISTS show_details_checks (
         show_name TEXT PRIMARY KEY,
+        last_attempt TEXT,
+        checked_at TEXT
+      );
+    `);
+
+    await db.exec(`
+      CREATE TABLE IF NOT EXISTS movie_details_checks (
+        movie_name TEXT PRIMARY KEY,
         last_attempt TEXT,
         checked_at TEXT
       );
@@ -1901,6 +1910,56 @@ export async function deleteShowDetailsCheckRow(showName) {
   return withWriteTx("main", async (db) => {
     await withRetry(() =>
       db.run('DELETE FROM show_details_checks WHERE show_name = ?', [showName])
+    );
+  });
+}
+
+/**
+ * Every film's row in movie_details_checks. One read serves a whole scan.
+ *
+ * @returns {Promise<Array<{movieName: string, lastAttempt: string|null, checkedAt: string|null}>>}
+ */
+export async function getMovieDetailsCheckRows() {
+  return withDb("main", async (db) => {
+    const rows = await withRetry(() => db.all('SELECT * FROM movie_details_checks'));
+    return rows.map((r) => ({
+      movieName: r.movie_name,
+      lastAttempt: r.last_attempt,
+      checkedAt: r.checked_at,
+    }));
+  });
+}
+
+/**
+ * Record that TMDB was asked about a film's details (upsert).
+ *
+ * @param {string} movieName
+ * @param {{answered: boolean}} outcome - false keeps the stored checked_at, as
+ *   in recordShowDetailsCheckRow.
+ */
+export async function recordMovieDetailsCheckRow(movieName, { answered }) {
+  return withWriteTx("main", async (db) => {
+    const now = new Date().toISOString();
+    await withRetry(() =>
+      db.run(
+        `INSERT INTO movie_details_checks (movie_name, last_attempt, checked_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(movie_name) DO UPDATE SET
+           last_attempt = excluded.last_attempt,
+           checked_at = COALESCE(excluded.checked_at, movie_details_checks.checked_at)`,
+        [movieName, now, answered ? now : null]
+      )
+    );
+  });
+}
+
+/**
+ * Remove a film's row (removal cascade). Idempotent.
+ */
+export async function deleteMovieDetailsCheckRow(movieName) {
+  return withWriteTx("main", async (db) => {
+    await withRetry(() =>
+      db.run('DELETE FROM movie_details_checks WHERE movie_name = ?', [movieName])
     );
   });
 }

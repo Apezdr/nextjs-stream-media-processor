@@ -22,7 +22,7 @@ import {
   pathExists
 } from '../utils/fileUtils.mjs';
 import { getLastModifiedTime } from '../utils/utils.mjs';
-import { SHOW_DETAILS_MAX_AGE_HOURS } from './showDetailsRefresh.mjs';
+import { DETAILS_MAX_AGE_HOURS } from './detailsRefresh.mjs';
 import { SEASON_LIST_MAX_AGE_HOURS, refreshEpisode } from './seasonDetailsRefresh.mjs';
 import {
   downloadMediaImages,
@@ -684,7 +684,7 @@ export class MetadataGenerator {
         // week to week while it runs: without a limit the refetch a new episode
         // sets off would write the old reply back. A forceRefresh takes no
         // stored reply at all.
-        const freshness = { maxAgeHours: this.config.forceRefresh ? 0 : SHOW_DETAILS_MAX_AGE_HOURS };
+        const freshness = { maxAgeHours: this.config.forceRefresh ? 0 : DETAILS_MAX_AGE_HOURS };
 
         if (tmdbConfig.tmdb_id) {
           // Use existing TMDB ID
@@ -951,12 +951,14 @@ export class MetadataGenerator {
       // Fetch TMDB data. Embedded-response blurhash stays off for scanner
       // fetches (B-1) — see the matching note in generateForShow.
       let tmdbData;
+      // As for a show: no old stored reply, and none at all on a forceRefresh.
+      const freshness = { maxAgeHours: this.config.forceRefresh ? 0 : DETAILS_MAX_AGE_HOURS };
       if (tmdbConfig.tmdb_id) {
         // Use existing TMDB ID
-        tmdbData = await fetchComprehensiveMediaDetails(movieName, 'movie', tmdbConfig.tmdb_id, false);
+        tmdbData = await fetchComprehensiveMediaDetails(movieName, 'movie', tmdbConfig.tmdb_id, false, freshness);
       } else {
         // Search for TMDB ID
-        tmdbData = await fetchComprehensiveMediaDetails(movieName, 'movie', null, false);
+        tmdbData = await fetchComprehensiveMediaDetails(movieName, 'movie', null, false, freshness);
 
         // Update config with found TMDB ID. Stamped `auto`: a search result
         // is the one kind of pin an identity provider may later correct.

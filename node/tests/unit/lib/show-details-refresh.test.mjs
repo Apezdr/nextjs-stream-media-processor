@@ -119,6 +119,12 @@ describe('refreshShowDetails', () => {
     expect(await readFile()).toEqual(stored);
   });
 
+  it('a show TMDB removed keeps its file, and TMDB did answer', async () => {
+    fetchComprehensiveMediaDetails.mockRejectedValue(Object.assign(new Error('TMDB API request failed'), { status: 404 }));
+    expect(await refresh()).toMatchObject({ attempted: true, answered: true, changed: false });
+    expect(await readFile()).toEqual(stored);
+  });
+
   it.each([
     ['is frozen', { tmdbConfig: { tmdb_id: 7, update_metadata: false } }],
     ['has no TMDB id pinned', { tmdbConfig: {} }],

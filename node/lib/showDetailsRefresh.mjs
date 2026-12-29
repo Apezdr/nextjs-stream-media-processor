@@ -17,17 +17,9 @@
 // their content is made here.
 
 import { createCategoryLogger } from './logger.mjs';
-import { fetchComprehensiveMediaDetails } from '../utils/tmdb.mjs';
-import { applyMetadataOverrides, isUpdateAllowed } from '../utils/tmdbConfig.mjs';
-import { getMetadataFilePath, writeMetadataFile } from '../utils/fileUtils.mjs';
+import { DETAILS_MAX_AGE_HOURS, NOT_ATTEMPTED, refreshDetails, timeOf } from './detailsRefresh.mjs';
 
 const logger = createCategoryLogger('show-details-refresh');
-
-/**
- * How old a show's details may get: the oldest stored TMDB reply a show-level
- * fetch may use, and the time between two checks of the same show.
- */
-export const SHOW_DETAILS_MAX_AGE_HOURS = 24;
 
 // TMDB goes on correcting a show after its last episode. One that has ended is
 // left alone once it has been looked at this long after that episode.
@@ -35,12 +27,6 @@ const SETTLED_AFTER_DAYS = 90;
 
 const HOUR_MS = 3600_000;
 const OVER = new Set(['Ended', 'Canceled']);
-
-/** A date as milliseconds, or -Infinity when there is none that parses. */
-export const timeOf = (date) => {
-  const time = Date.parse(date ?? '');
-  return Number.isNaN(time) ? -Infinity : time;
-};
 
 /**
  * Whether a show was over, and long enough for TMDB to be done with it, at the
@@ -64,7 +50,7 @@ export const isSettled = (details, at) =>
  * @returns {boolean}
  */
 export function isShowDetailsRefreshDue({ details, check = null, now }) {
-  const cutoff = now.getTime() - SHOW_DETAILS_MAX_AGE_HOURS * HOUR_MS;
+  const cutoff = now.getTime() - DETAILS_MAX_AGE_HOURS * HOUR_MS;
   if (timeOf(check?.lastAttempt) > cutoff) return false;
 
   // `last_updated` is the generator's own fetch, which needs no repeating.
@@ -74,33 +60,9 @@ export function isShowDetailsRefreshDue({ details, check = null, now }) {
   return !isSettled(details, lastLooked);
 }
 
-// Figures TMDB moves every day for every title. They are stored with whatever
-// else changed, but are no reason to rewrite the file: that moves the URL hash,
-// and the frontend then stores the whole document again. `order` is a person's
-// number in the billing of the whole show: one guest star added renumbers
-// everyone after them. The lists come in that order, and a changed sequence is
-// still a difference.
-const DRIFTING_FIELDS = new Set(['popularity', 'vote_average', 'vote_count', 'order', 'last_updated']);
-
-/** The details as comparable text: keys sorted, drifting and `_cached`-style fields left out. */
-const comparable = (details) =>
-  JSON.stringify(details, (key, value) => {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
-    return Object.fromEntries(
-      Object.entries(value)
-        .filter(([name]) => !DRIFTING_FIELDS.has(name) && !name.startsWith('_'))
-        .sort(([a], [b]) => (a < b ? -1 : 1))
-    );
-  });
-
-/** Whether two sets of details say the same, drifting figures aside. */
-export const sameDetails = (a, b) => comparable(a) === comparable(b);
-
-const NOT_ATTEMPTED = Object.freeze({ attempted: false, answered: false, changed: false, pristineMetadata: null });
-
 /**
- * Ask TMDB about a show when that is due, and rewrite its metadata.json when
- * the answer differs. Never throws: a failed attempt leaves the file alone.
+ * Compare a show's details with TMDB when that is due, and rewrite its
+ * metadata.json when they differ.
  *
  * @param {Object} opts
  * @param {string} opts.showName
@@ -109,38 +71,13 @@ const NOT_ATTEMPTED = Object.freeze({ attempted: false, answered: false, changed
  * @param {string} opts.metadata - its metadata.json as the scanner read it
  * @param {{lastAttempt?: string|null, checkedAt?: string|null}|null} [opts.check]
  * @param {Date} [opts.now]
- * @returns {Promise<{attempted: boolean, answered: boolean, changed: boolean, pristineMetadata: string|null}>}
- *   `attempted`: TMDB was asked; `answered`: it replied and the file is current;
- *   `changed`: the file was rewritten; `pristineMetadata`: the raw payload
- *   behind that rewrite, for the show's row (G-5).
+ * @returns {Promise<Object>} See refreshDetails (detailsRefresh.mjs)
  */
 export async function refreshShowDetails({ showName, showPath, tmdbConfig, metadata, check = null, now = new Date() }) {
-  // A frozen show is not touched, and one without an id is the generator's to match.
-  if (!isUpdateAllowed(tmdbConfig) || !tmdbConfig.tmdb_id) return NOT_ATTEMPTED;
-
   // No id: the scanner's stand-in for a file it could not parse, or one that
   // holds only overrides. Either way, not details to bring up to date.
   const details = metadata ? JSON.parse(metadata) : null;
   if (!details?.id || !isShowDetailsRefreshDue({ details, check, now })) return NOT_ATTEMPTED;
 
-  try {
-    const fetched = await fetchComprehensiveMediaDetails(showName, 'tv', tmdbConfig.tmdb_id, false, { maxAgeHours: 0 });
-    const fresh = applyMetadataOverrides(fetched, tmdbConfig);
-    if (sameDetails(fresh, details)) return { ...NOT_ATTEMPTED, attempted: true, answered: true };
-
-    await writeMetadataFile(getMetadataFilePath(showPath), fresh);
-    logger.info(`Show details changed on TMDB: ${showName}`, {
-      'media.name': showName,
-      'media.type': 'tv',
-      'cast.before': details.cast?.length ?? 0,
-      'cast.after': fresh.cast?.length ?? 0,
-    });
-    return { attempted: true, answered: true, changed: true, pristineMetadata: JSON.stringify(fetched) };
-  } catch (error) {
-    logger.warn(`Could not refresh the details of ${showName}: ${error.message}`, {
-      'media.name': showName,
-      'media.type': 'tv',
-    });
-    return { ...NOT_ATTEMPTED, attempted: true };
-  }
+  return refreshDetails({ mediaType: 'tv', name: showName, dir: showPath, tmdbConfig, details, logger });
 }

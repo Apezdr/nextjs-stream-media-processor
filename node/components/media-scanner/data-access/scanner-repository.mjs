@@ -18,6 +18,9 @@ import {
   getShowDetailsCheckRows,
   recordShowDetailsCheckRow,
   deleteShowDetailsCheckRow,
+  getMovieDetailsCheckRows,
+  recordMovieDetailsCheckRow,
+  deleteMovieDetailsCheckRow,
   getSeasonDetailsCheckRows,
   recordSeasonDetailsCheckRows,
   deleteSeasonDetailsCheckRows,
@@ -482,6 +485,29 @@ export async function recordShowDetailsCheck(showName, { answered }) {
  */
 export async function clearShowDetailsCheck(showName) {
   await deleteShowDetailsCheckRow(showName);
+}
+
+/**
+ * When TMDB was last asked about each film's details (lib/movieDetailsRefresh.mjs).
+ *
+ * @returns {Promise<Map<string, {lastAttempt: string|null, checkedAt: string|null}>>}
+ */
+export async function getMovieDetailsChecks() {
+  return new Map((await getMovieDetailsCheckRows()).map(({ movieName, ...check }) => [movieName, check]));
+}
+
+/**
+ * Record an attempt to refresh a film's details, and whether TMDB answered.
+ */
+export async function recordMovieDetailsCheck(movieName, { answered }) {
+  await recordMovieDetailsCheckRow(movieName, { answered });
+}
+
+/**
+ * Forget a film that left the filesystem (removal cascade). Idempotent.
+ */
+export async function clearMovieDetailsCheck(movieName) {
+  await deleteMovieDetailsCheckRow(movieName);
 }
 
 /**
