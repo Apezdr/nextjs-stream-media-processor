@@ -10,6 +10,7 @@
 import { describe, it, expect, jest, beforeAll, afterAll, beforeEach } from '@jest/globals';
 import { promises as fs } from 'fs';
 import http from 'http';
+import net from 'net';
 import os from 'os';
 import path from 'path';
 import { execFile } from 'child_process';
@@ -98,7 +99,18 @@ const until = async (condition, ms = 5000) => {
         ...x265(''), '-c:a', 'ac3', source('hdr10.mkv'),
       ]));
     }
+    // Two halves encoded differently, for a source whose header changes partway.
+    const half = (seconds, name, ...how) =>
+      ffmpeg([...picture('320x180', seconds), ...x264, '-g', '48', '-keyint_min', '48', ...how, '-f', 'flv', source(name)]);
+    jobs.push(half(10, 'first.flv', '-bf', '0'), half(80, 'second.flv', '-bf', '2', '-refs', '4', '-crf', '30', '-output_ts_offset', '10'));
     await Promise.all(jobs);
+
+    const FLV_HEADER_BYTES = 13;
+    const [first, second, long] = await Promise.all(['first.flv', 'second.flv', 'long.mkv'].map((name) => fs.readFile(source(name))));
+    await fs.writeFile(source('joined.flv'), Buffer.concat([first, second.subarray(FLV_HEADER_BYTES)]));
+    await ffmpeg(['-i', source('joined.flv'), '-c', 'copy', source('joined.mp4')]);
+    // The header still says 130 s, and there is nothing to read after about half of them.
+    await fs.writeFile(source('cut.mkv'), long.subarray(0, long.length / 2));
 
     const { handleClipFileRequest } = await import('../../clipFileHandler.mjs');
     const app = express();
@@ -223,6 +235,39 @@ const until = async (condition, ms = 5000) => {
     quiet.info.mockClear();
     expect((await follow(url('start=9&end=11'))).complete).toBe(true);
     expect(quiet.info).not.toHaveBeenCalled();
+  }, 30_000);
+
+  it("does not keep a copy that stops decoding where the source's header changes, and encodes the next one", async () => {
+    use('joined.mp4');
+    expect((await follow(url('start=8&end=14'))).complete).toBe(false);
+    expect(await cached()).toEqual([]);
+    expect(quiet.error).toHaveBeenCalledWith(expect.stringContaining('no picture that decodes'));
+
+    const { complete, bytes } = await follow(url('start=8&end=14'));
+    expect(complete).toBe(true);
+    expect(Number((await inspect(bytes)).video.nb_read_frames)).toBeGreaterThanOrEqual(143);
+    expect((await cached())[0]).toContain('-h264-file.mp4');
+  }, 30_000);
+
+  it('does not take a clip for whole when the source could not be read to the end of it', async () => {
+    use('cut.mkv');
+    expect((await follow(url('start=5&end=10'))).complete).toBe(true);
+    expect((await follow(url('start=50&end=69'))).complete).toBe(false);
+    expect((await fetch(url('start=50&end=69'), { method: 'HEAD' })).status).toBe(422);
+    expect((await cached()).filter((name) => name.includes('start_50'))).toEqual([]);
+  }, 30_000);
+
+  it('tells whoever asks in HTTP/1.0 not to keep a clip it cannot see the end of', async () => {
+    const answer = await new Promise((resolve, reject) => {
+      const received = [];
+      const { pathname, search, port } = new URL(url());
+      const socket = net.connect(port, '127.0.0.1', () => socket.write(`GET ${pathname}${search} HTTP/1.0\r\n\r\n`));
+      socket.on('data', (piece) => received.push(piece)).on('end', () => resolve(Buffer.concat(received).toString('latin1'))).on('error', reject);
+    });
+    const head = answer.slice(0, answer.indexOf('\r\n\r\n')).toLowerCase();
+    expect(head).toContain('cache-control: no-store');
+    expect(head).not.toContain('content-length');
+    expect((await fetch(url())).headers.get('cache-control')).toContain('max-age=31536000');
   }, 30_000);
 
   (haveHevc ? it : it.skip)('copies HEVC in the one shape every player opens, before the first byte is sent', async () => {

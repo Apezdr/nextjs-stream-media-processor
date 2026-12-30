@@ -83,10 +83,12 @@ function waysToMake(clip, source) {
 /** Whether a request is for the whole file. `bytes=0-` is, and is what browsers send for any video. */
 const wantsAll = (req) => req.method === 'GET' && [undefined, 'bytes=0-'].includes(req.headers.range);
 
-async function sendWhileMade(res, reader) {
+async function sendWhileMade(req, res, reader) {
   res.writeHead(200, {
     'Content-Type': CLIP_CONTENT_TYPE,
-    'Cache-Control': CLIP_CACHE_CONTROL,
+    // HTTP/1.0, in which some proxies ask, cannot tell a response that broke
+    // off from one that is over: a clip cut short would be kept as the clip.
+    'Cache-Control': req.httpVersion === '1.0' ? 'no-store' : CLIP_CACHE_CONTROL,
     // To an nginx in front: pass it on as it comes, or the first pictures wait for the last.
     'X-Accel-Buffering': 'no',
   });
@@ -107,7 +109,7 @@ async function serveNewClip(req, res, ways) {
         return;
       }
       await reader.begun;
-      await sendWhileMade(res, reader);
+      await sendWhileMade(req, res, reader);
       return;
     } catch (error) {
       if (res.destroyed && !res.headersSent) return; // left before there was anything to send

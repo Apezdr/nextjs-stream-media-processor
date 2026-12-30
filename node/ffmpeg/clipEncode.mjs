@@ -700,9 +700,10 @@ export function buildOriginalArgs({ videoPath, source, plan, audioTrack = 0, out
  *
  * @param {string} videoPath
  * @param {number} time - Timestamp in seconds
+ * @param {{ signal?: AbortSignal, timeout?: number }} [limits] - When to stop looking; no limit unless given
  * @returns {Promise<number|null>} null when ffprobe reports no frame
  */
-export async function probeKeyframeAtOrBefore(videoPath, time) {
+export async function probeKeyframeAtOrBefore(videoPath, time, limits = {}) {
   const { stdout } = await execFileAsync('ffprobe', [
     '-v', 'error',
     '-select_streams', 'V:0',
@@ -711,7 +712,7 @@ export async function probeKeyframeAtOrBefore(videoPath, time) {
     '-of', 'csv=p=0',
     '-read_intervals', `${seconds(time)}%+#1`,
     videoPath,
-  ]);
+  ], limits);
   const keyframeTime = parseFloat(stdout);
   return Number.isFinite(keyframeTime) ? keyframeTime : null;
 }

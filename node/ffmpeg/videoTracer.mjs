@@ -31,6 +31,8 @@ const videoProcessingErrors = createHistogram(meter, 'video.processing.errors', 
  * @param {number} options.startTime Clip start in the source, seconds
  * @param {number} options.duration Clip length, seconds
  * @param {string} options.codec What the clip's video is ('h264', 'copy-hevc', ...)
+ * @param {AbortSignal} [options.signal] Aborts when nobody wants the clip any
+ *   more. What `fn` throws after that is passed on, and is not counted as an error
  * @param {Function} fn Function to execute within the span
  * @returns {Promise<any>} Result of the function execution
  */
@@ -45,17 +47,28 @@ export async function withClipGenerationSpan(options, fn) {
   };
 
   const startTime = Date.now();
+  let stopped = null;
+  const work = async (span) => {
+    try {
+      return await fn(span);
+    } catch (error) {
+      if (!options.signal?.aborted) throw error;
+      stopped = error;
+      span.setAttribute('video.stopped', true);
+    }
+  };
   try {
-    const result = await withSpan(tracer, 'video.clip.generate', fn, attributes);
+    const result = await withSpan(tracer, 'video.clip.generate', work, attributes);
 
     // Record metrics
-    const duration = Date.now() - startTime;
-    videoClipGenerationDuration.record(duration, {
-      'video.codec': options.codec || 'unknown',
-      'video.duration': options.duration || 0
-    });
-
-    return result;
+    if (!stopped) {
+      const duration = Date.now() - startTime;
+      videoClipGenerationDuration.record(duration, {
+        'video.codec': options.codec || 'unknown',
+        'video.duration': options.duration || 0
+      });
+      return result;
+    }
   } catch (error) {
     // Record error metrics
     videoProcessingErrors.record(1, {
@@ -64,6 +77,7 @@ export async function withClipGenerationSpan(options, fn) {
     });
     throw error;
   }
+  throw stopped;
 }
 
 /**
