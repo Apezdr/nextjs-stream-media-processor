@@ -10,7 +10,7 @@ import { describe, it, expect, beforeEach, afterEach } from '@jest/globals';
 import { promises as fs } from 'fs';
 import os from 'os';
 import path from 'path';
-import { findHevcSampleEntry, listRecordArrays, relabelAsHvc1 } from '../../../ffmpeg/hevcSampleEntry.mjs';
+import { declareHvc1, findArrivingMoov, findHevcSampleEntry, listRecordArrays, relabelAsHvc1 } from '../../../ffmpeg/hevcSampleEntry.mjs';
 
 const VPS = 32;
 const SPS = 33;
@@ -115,5 +115,30 @@ describe('relabelAsHvc1', () => {
 
     await fs.writeFile(file, 'clip bytes');
     await expect(relabelAsHvc1(file)).rejects.toThrow(/no index/);
+  });
+});
+
+describe('the header of a clip that is still arriving', () => {
+  const clip = mp4(video('hev1', record(VPS, SPS, PPS)), audio);
+  const mediaAt = clip.indexOf('mdat', 0, 'latin1') - 4;
+
+  it('is found as soon as all of it is there, and not before', () => {
+    for (let length = 0; length < mediaAt; length++) expect(findArrivingMoov(clip.subarray(0, length))).toBeNull();
+    const { start, end } = findArrivingMoov(clip.subarray(0, mediaAt));
+    expect(clip.subarray(start, end).equals(moovOf(clip))).toBe(true);
+  });
+
+  it('is relabelled in place to the same bytes as a finished file', async () => {
+    const arriving = Buffer.from(clip);
+    const { start, end } = findArrivingMoov(arriving);
+    declareHvc1(arriving.subarray(start, end));
+    await fs.writeFile(file, clip);
+    await relabelAsHvc1(file);
+    expect(arriving.equals(await fs.readFile(file))).toBe(true);
+  });
+
+  it('is refused when the media comes first, or when it is no MP4', () => {
+    expect(() => findArrivingMoov(Buffer.concat([box('ftyp'), box('moof', Buffer.alloc(8))]))).toThrow(/ahead of its index/);
+    expect(() => findArrivingMoov(Buffer.from('not an mp4 at all'))).toThrow(/begins with/);
   });
 });

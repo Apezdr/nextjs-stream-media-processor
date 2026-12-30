@@ -42,7 +42,7 @@ Almost all of this backend's state is derived and rebuildable (SQLite mirrors th
 
 Requests beyond the limit wait their turn, and a waiting clip is dropped if the viewer who asked for it has gone. Lower it on a server where clip encodes compete with the scanner; raise it on one with cores to spare.
 
-An encoded clip is kept until nobody has played it for 30 days, and an original-quality copy, which is much larger, for two days. Past `VIDEO_CLIP_CACHE_MAX_GB` the copies go first, then the encoded clips, and in each case the ones played longest ago before the others. The size is checked every 10 minutes and a clip played in the last 10 minutes is never removed, so leave some room on the disk above the limit.
+An encoded clip is kept until nobody has played it for 30 days. An original-quality copy, which is much larger, and an episode preview (`/videoClip/.../clip.mp4`), which is quick to make again, are kept for two days. Past `VIDEO_CLIP_CACHE_MAX_GB` those two go first, then the encoded clips, and in each case the ones played longest ago before the others. The size is checked every 10 minutes and a clip played in the last 10 minutes is never removed, so leave some room on the disk above the limit.
 
 A file with several audio tracks (a film with its original and a dub) has them in whatever order its release put them. With `PREFERRED_AUDIO_LANGUAGE` set, a clip carries the track tagged with that language when the file has one, passing over commentary and audio-description tracks; otherwise, and always when it is unset, it carries the first track. Nothing is assumed about the language until you set it. Changing it makes new clips for the titles it affects and leaves the rest of the cache alone.
 
