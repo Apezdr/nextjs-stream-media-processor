@@ -463,7 +463,7 @@ The folder's number is the season's identity in all of this. Nothing in the libr
 - *Every season is published exactly once.* A link that cannot be followed (no such folder or season, a number the show has in its own folder, a season another show already took) takes nothing, and is logged when it first happens. Only a folder's own seasons can be taken, never one it was given.
 - *Asking for it.* A client asks for frames, sprites, clips and captions by what is published. `locateSeason()` (`node/lib/locateSeason.mjs`) turns that into the folder and season that have the files: as the `inSeasonFolder` middleware on every `/:showName/:season/...` route, so cache names stay those of the folder, and in the caption and subtitle-save paths. The old address goes on working.
 
-Taking `folder` out puts both shows back as they were.
+Taking `folder` out puts both shows back in the listing as they were. The web app carries an episode's document with it both ways, by that id, but not what an admin wrote on the season or the show itself: those have no id of their own to go by. A combined season is seen by whoever may see the show it is listed with.
 
 ---
 
