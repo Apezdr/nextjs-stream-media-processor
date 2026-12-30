@@ -7,7 +7,7 @@
  * testing decision logic, not the actual transcription.
  */
 
-import { describe, it, expect, beforeEach, jest } from '@jest/globals';
+import { describe, it, expect, beforeAll, beforeEach, jest } from '@jest/globals';
 import { promises as fs } from 'fs';
 import { join } from 'path';
 import os from 'os';
@@ -74,7 +74,9 @@ jest.unstable_mockModule('../../../sqlite/processTracking.mjs', () => ({
   getProcessTrackingDb: jest.fn(async () => ({}))
 }));
 jest.unstable_mockModule('../../../sqliteDatabase.mjs', () => ({
-  releaseDatabase: jest.fn(async () => {})
+  releaseDatabase: jest.fn(async () => {}),
+  getTVShowByName: jest.fn(async () => null),
+  getTVShowSeasonFolders: jest.fn(async () => ({}))
 }));
 
 // Use a tmp BASE_PATH so resolveTarget can readdir something real.
@@ -88,6 +90,7 @@ process.env.CAPTIONS_TMP_DIR = join(tmpRoot, 'caption-tmp');
 
 // Pull refs to the mocked process-tracking functions so we can assert calls.
 const processTracking = await import('../../../sqlite/processTracking.mjs');
+const { getTVShowSeasonFolders } = await import('../../../sqliteDatabase.mjs');
 const { extractAudio } = await import('../../../components/caption-generator/domain/audio-extractor.mjs');
 const whisper = await import('../../../lib/whisper.mjs');
 
@@ -98,6 +101,7 @@ const {
   getJob,
   getHealthSnapshot,
   prepareCaptionModel,
+  resolveRequest,
   _resetStateForTests,
   FeatureDisabledError,
   ModelLanguageError,
@@ -121,6 +125,28 @@ function audioTrack(index, language, overrides = {}) {
 }
 
 // ---- Tests ----------------------------------------------------------------
+
+describe('resolveRequest', () => {
+  const request = { mediaType: 'tv', mediaTitle: 'Tides', language: 'en', season: '02', episode: '01' };
+  const seasonDir = join(tmpRoot, 'tv', 'Tides Again', 'Season 1');
+  beforeAll(async () => {
+    await fs.mkdir(seasonDir, { recursive: true });
+    await fs.mkdir(join(tmpRoot, 'tv', 'Tides', 'Season 1'), { recursive: true });
+    await fs.writeFile(join(seasonDir, 'Tides Again - S01E01.mkv'), 'fakebytes');
+  });
+
+  it('finds an episode whose files are in another show\'s folder, and puts the caption beside them', async () => {
+    getTVShowSeasonFolders.mockResolvedValueOnce({ 2: { folder: 'Tides Again', season: 1 } });
+    const target = await resolveRequest(request);
+    expect(target.videoPath).toBe(join(seasonDir, 'Tides Again - S01E01.mkv'));
+    expect(target.srtPath).toBe(join(seasonDir, 'Tides Again - S01E01.en.auto.srt'));
+    expect(target.srtPublicUrl).toContain('/tv/Tides%20Again/Season%201/');
+  });
+
+  it('a season the show does not have is still not found', async () => {
+    await expect(resolveRequest(request)).rejects.toThrow('Season 2 not found');
+  });
+});
 
 describe('enqueueCaptionJob', () => {
   beforeEach(() => {

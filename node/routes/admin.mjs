@@ -2,6 +2,7 @@ import express from 'express';
 import { promises as fs } from 'fs';
 import { join, dirname } from 'path';
 import { createCategoryLogger } from '../lib/logger.mjs';
+import { locateSeason } from '../lib/locateSeason.mjs';
 import { authenticateUser, requireAdmin } from '../middleware/auth.mjs';
 import { fileExists, findVideoFile, stripVideoExtension, findSeasonFolder, safeJoin, PathTraversalError } from '../utils/utils.mjs';
 import { loadTmdbConfig, saveTmdbConfig, getTmdbConfigFilePath, stampProvenanceForOperatorWrite, InvalidTmdbConfigError } from '../utils/tmdbConfig.mjs';
@@ -93,16 +94,17 @@ router.post('/subtitles/save', authenticateUser, requireAdmin, async (req, res) 
             mediaFilePath = join(movieDir, videoFile);
 
         } else {
-            // For TV shows
-            const decodedMediaTitle = decodeURIComponent(mediaTitle);
-            const showDir = safeJoin(join(BASE_PATH, 'tv'), decodedMediaTitle);
+            // For TV shows: the files may be in another show's folder than
+            // the one the episode is shown under.
+            const place = await locateSeason(decodeURIComponent(mediaTitle), season);
+            const showDir = safeJoin(join(BASE_PATH, 'tv'), place.showName);
 
             // Match the season folder numerically ("Season 1", "Season 01",
             // "Season 2 - Pilot Arc") instead of assuming a literal
             // `Season ${season}` name. The folder name comes from readdir, so
             // it cannot introduce traversal; only the title needs safeJoin.
             const showEntries = await fs.readdir(showDir);
-            const seasonFolder = findSeasonFolder(showEntries, season);
+            const seasonFolder = findSeasonFolder(showEntries, place.season);
             if (!seasonFolder) {
                 return res.status(404).json({ error: `Season ${season} not found` });
             }
@@ -113,7 +115,7 @@ router.post('/subtitles/save', authenticateUser, requireAdmin, async (req, res) 
 
             // Look for file matching S01E01 pattern (case insensitive);
             // pad from the parsed integer so pre-padded inputs ("01") work too
-            const paddedSeason = String(parseInt(season, 10)).padStart(2, '0');
+            const paddedSeason = String(parseInt(place.season, 10)).padStart(2, '0');
             const paddedEpisode = String(parseInt(episode, 10)).padStart(2, '0');
             const episodePattern = new RegExp(`S${paddedSeason}E${paddedEpisode}`, 'i');
 

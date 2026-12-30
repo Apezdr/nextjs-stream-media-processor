@@ -33,6 +33,7 @@ jest.unstable_mockModule('../../../sprite.mjs', () => ({
 jest.unstable_mockModule('../../../sqliteDatabase.mjs', () => ({
   initializeDatabase: jest.fn(async () => ({})),
   getTVShowByName: jest.fn(async () => null),
+  getTVShowSeasonFolders: jest.fn(async () => ({})),
   getMovieByName: jest.fn(async (name) => (name === 'Missing Movie' ? null : { name })),
   releaseDatabase: jest.fn(async () => {}),
 }));
@@ -52,6 +53,7 @@ jest.unstable_mockModule('../../../utils/mediaResolution.mjs', () => ({
   resolveMovieVideo: jest.fn(async ({ movieName }) => ({ path: `/lib/movies/${movieName}/${movieName}.mkv` })),
   resolveEpisodeVideo: jest.fn(async () => null),
   findEpisodeEntry: jest.fn(() => null),
+  findSeasonEntry: jest.fn(() => null),
 }));
 jest.unstable_mockModule('../../../infoManager.mjs', () => ({
   getInfo: jest.fn(async () => ({ uuid: '581bf51c-0000-4000-8000-000000000000' })),

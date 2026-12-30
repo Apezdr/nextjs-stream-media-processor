@@ -11,6 +11,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import {
   InvalidTmdbConfigError,
+  getSeasonFolders,
   getSeasonLinks,
   hasMetadataOverrideKey,
   getMetadataOverrides,
@@ -97,6 +98,14 @@ describe('season links (`seasons`)', () => {
     expect(validateTmdbConfig({ seasons: { 0: { tmdb_id: 5, season: 0 } } }).seasons).toEqual({ 0: { tmdb_id: 5, season: 0 } });
   });
 
+  it('may say the season is in another show\'s folder', () => {
+    const config = { tmdb_id: 10, seasons: { ...linked.seasons, 4: { tmdb_id: 55, season: 2, folder: 'Other Show: Part 2...' } } };
+    expect(validateTmdbConfig(config).seasons).toEqual(config.seasons);
+    expect(getSeasonFolders(config)).toEqual({ 4: { folder: 'Other Show: Part 2...', season: 2 } });
+    expect(getSeasonFolders(linked)).toEqual({});
+    expect(getSeasonFolders(validateTmdbConfig({}))).toEqual({});
+  });
+
   // Dropping a wrong link would fill the season from another story.
   it.each([
     ['not an object', [], 'expected an object'],
@@ -107,7 +116,10 @@ describe('season links (`seasons`)', () => {
     ['an id as text', { 3: { tmdb_id: '33', season: 1 } }, 'season 3 needs a tmdb_id'],
     ['no season', { 3: { tmdb_id: 33 } }, 'season 3 needs the season it is in TMDB series 33'],
     ['a blank name', { 3: { tmdb_id: 33, season: 1, name: ' ' } }, 'season 3 has an empty name'],
-    ['a key that does nothing', { 3: { tmdb_id: 33, season: 1, folder: 'Other Show' } }, 'season 3 has an unknown key: folder'],
+    ['a path for a folder', { 3: { tmdb_id: 33, season: 1, folder: 'Other Show/Season 1' } }, "season 3 needs the name of a show's folder"],
+    ['a way out of the library', { 3: { tmdb_id: 33, season: 1, folder: '..' } }, "season 3 needs the name of a show's folder"],
+    ['a blank folder', { 3: { tmdb_id: 33, season: 1, folder: ' ' } }, "season 3 needs the name of a show's folder"],
+    ['a key that does nothing', { 3: { tmdb_id: 33, season: 1, path: 'Other Show' } }, 'season 3 has an unknown key: path'],
   ])('are refused, not dropped, when wrong: %s', (_, seasons, problem) => {
     expect(() => validateTmdbConfig({ tmdb_id: 10, seasons })).toThrow(InvalidTmdbConfigError);
     expect(() => validateTmdbConfig({ tmdb_id: 10, seasons })).toThrow(problem);

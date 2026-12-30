@@ -62,7 +62,9 @@ jest.unstable_mockModule('../../../sqlite/processTracking.mjs', () => ({
   getProcessTrackingDb: jest.fn(async () => ({}))
 }));
 jest.unstable_mockModule('../../../sqliteDatabase.mjs', () => ({
-  releaseDatabase: jest.fn(async () => {})
+  releaseDatabase: jest.fn(async () => {}),
+  getTVShowByName: jest.fn(async () => null),
+  getTVShowSeasonFolders: jest.fn(async () => ({}))
 }));
 
 const tmpRoot = await fs.mkdtemp(join(os.tmpdir(), 'caption-audit-'));

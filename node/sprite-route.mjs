@@ -10,6 +10,7 @@ import { fileExists, shouldUseAvif, convertToAvif, spritesheetCacheDir } from '.
 import { resolveMovieVideo, resolveEpisodeVideo, findEpisodeEntry } from './utils/mediaResolution.mjs';
 import { getInfo } from './infoManager.mjs';
 import { createCategoryLogger } from './lib/logger.mjs';
+import { inSeasonFolder } from './lib/locateSeason.mjs';
 
 const logger = createCategoryLogger('sprite-route');
 
@@ -526,7 +527,7 @@ export function createSpriteRoutes(BASE_PATH) {
     handleSpriteSheetRequest(req, res, "movies", BASE_PATH);
   });
 
-  router.get("/spritesheet/tv/:showName/:season/:episode", (req, res) => {
+  router.get("/spritesheet/tv/:showName/:season/:episode", inSeasonFolder, (req, res) => {
     handleSpriteSheetRequest(req, res, "tv", BASE_PATH);
   });
 
@@ -535,7 +536,7 @@ export function createSpriteRoutes(BASE_PATH) {
     handleVttRequest(req, res, "movies", BASE_PATH);
   });
 
-  router.get("/vtt/tv/:showName/:season/:episode", (req, res) => {
+  router.get("/vtt/tv/:showName/:season/:episode", inSeasonFolder, (req, res) => {
     handleVttRequest(req, res, "tv", BASE_PATH);
   });
 
