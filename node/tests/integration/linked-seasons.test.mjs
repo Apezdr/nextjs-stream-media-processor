@@ -12,7 +12,9 @@
  *     one scan;
  *   - the later checks (new guest stars, a thin episode) go by the links too;
  *   - a link that cannot be used, or an entry TMDB removed, changes nothing on
- *     disk and holds up no other show.
+ *     disk and holds up no other show;
+ *   - a season whose files are in another show's folder is published with this
+ *     show, found by that address, and given back when its link goes.
  */
 
 import { describe, it, expect, jest, beforeAll, beforeEach, afterAll } from '@jest/globals';
@@ -65,7 +67,9 @@ const { scanTVShows } = await import('../../components/media-scanner/domain/tv-s
 const { MetadataGenerator } = await import('../../lib/metadataGenerator.mjs');
 const { getEpisodeMetadataPath, getEpisodeThumbnailPath } = await import('../../utils/fileUtils.mjs');
 const sqliteDb = await import('../../sqliteDatabase.mjs');
-const { buildTvPayloadEntry } = await import('../../lib/mediaPayload.mjs');
+const { buildTvPayloadEntry, buildPayloadMap } = await import('../../lib/mediaPayload.mjs');
+const { placeSeasonFolders } = await import('../../utils/seasonFolders.mjs');
+const { locateSeason, inSeasonFolder } = await import('../../lib/locateSeason.mjs');
 
 const TV = join(MEDIA, 'tv');
 const seasonDir = (show, season) => join(TV, show, `Season ${season}`);
@@ -319,5 +323,117 @@ describe('a show matched to its newest story', () => {
     await scan();
     expect(await details('Fiend')).toEqual(before);
     expect(await readEpisode('Fiend', 1, 1)).toMatchObject({ name: 'Series 303 S1E1' });
+  });
+});
+
+describe('a show whose second season is in another show\'s folder', () => {
+  const links = { 2: { tmdb_id: 33, season: 1, name: 'Again', folder: 'Tides Again' } };
+  /** What /media/tv publishes, as app.mjs builds it. */
+  const published = async () => buildPayloadMap(placeSeasonFolders(await sqliteDb.getTVShows()).shows, buildTvPayloadEntry);
+  const videoUrls = (body) => JSON.stringify(body).match(/"videoURL":"[^"]*"/g).sort();
+  const ids = (body) => [...JSON.stringify(body).matchAll(/"id":"(mid:[^"]*:s\d+e\d+)"/g)].map(([, id]) => id).sort();
+
+  beforeEach(async () => {
+    entry(10, 'Tides', { 1: story(10, 1, 2, [1, 2]) });
+    entry(33, 'Tides Again', { 1: story(33, 1, 2, [4], 'Miniseries') });
+    await addShow('Tides', { 1: 2 }, { tmdb_id: 10 });
+    await addShow('Tides Again', { 1: 2 }, { tmdb_id: 33 });
+    await settle();
+  });
+
+  it('is one show, with the same files and ids as the two had', async () => {
+    const before = await published();
+    expect(Object.keys(before)).toEqual(['Tides', 'Tides Again']);
+    await edit('Tides', { tmdb_id: 10, seasons: links }, 5);
+    expect((await scan()).error).toBe(null);
+
+    const after = await published();
+    expect(Object.keys(after)).toEqual(['Tides']);
+    expect(Object.keys(after.Tides.seasons)).toEqual(['Season 1', 'Season 2']);
+    expect(after.Tides.seasons['Season 2']).toMatchObject({ seasonNumber: 2, episodes: { S02E01: {}, S02E02: {} } });
+    expect(videoUrls(after)).toEqual(videoUrls(before));
+    expect(ids(after)).toEqual(ids(before));
+    expect(ids(after)).toHaveLength(4);
+  });
+
+  it('has the season in its details, without a folder or a file for it', async () => {
+    await edit('Tides', { tmdb_id: 10, seasons: links }, 5);
+    await scan();
+    const show = await details('Tides');
+    expect(show).toMatchObject({ number_of_seasons: 2, number_of_episodes: 4 });
+    expect(show.seasons.map((s) => [s.season_number, s.name])).toEqual([[1, 'Season 1'], [2, 'Again']]);
+    expect(show.cast.map((p) => p.id)).toEqual([1, 4, 2]);
+    expect(await fs.readdir(join(TV, 'Tides'))).not.toContain('Season 2');
+  });
+
+  it('leaves the other folder to its own scans: nothing about it is asked for or written again', async () => {
+    const before = await details('Tides Again');
+    const episode = await readEpisode('Tides Again', 1, 1);
+    await edit('Tides', { tmdb_id: 10, seasons: links }, 5);
+    await scan();
+    expect(generate).toHaveBeenCalledTimes(1);
+    expect(generate).toHaveBeenCalledWith(expect.objectContaining({ showName: 'Tides' }));
+    await addShow('Tides', { 1: 2 }, { tmdb_id: 10, seasons: links }); // the edit wiped the art, and no download here brings it back
+    await settle();
+    expect((await scan()).reprocessed).toBe(0);
+    expect(asked()).toEqual([]);
+    expect(await details('Tides Again')).toEqual(before);
+    expect(await readEpisode('Tides Again', 1, 1)).toEqual(episode);
+  });
+
+  it('is found by the address it is published under, and by its old one', async () => {
+    await edit('Tides', { tmdb_id: 10, seasons: links }, 5);
+    await scan();
+    expect(await locateSeason('Tides', '2')).toEqual({ showName: 'Tides Again', season: '1' });
+    expect(await locateSeason('Tides', '02')).toEqual({ showName: 'Tides Again', season: '1' });
+    expect(await locateSeason('Tides', '1')).toEqual({ showName: 'Tides', season: '1' });
+    expect(await locateSeason('Tides Again', '1')).toEqual({ showName: 'Tides Again', season: '1' });
+    expect(await locateSeason('Tides', '3')).toEqual({ showName: 'Tides', season: '3' });
+    expect(await locateSeason('No Such Show', '1')).toEqual({ showName: 'No Such Show', season: '1' });
+
+    const req = { params: { showName: 'Tides', season: '2', episode: '1' } };
+    const next = jest.fn();
+    await inSeasonFolder(req, {}, next);
+    expect(req.params).toEqual({ showName: 'Tides Again', season: '1', episode: '1' });
+    expect(next).toHaveBeenCalledWith();
+  });
+
+  it('is the show\'s own when its folder has that season too', async () => {
+    await addShow('Tides', { 2: 1 }, { tmdb_id: 10, seasons: links });
+    await edit('Tides', { tmdb_id: 10, seasons: links }, 5);
+    await scan();
+    expect(Object.keys(await published())).toEqual(['Tides', 'Tides Again']);
+    expect(await locateSeason('Tides', '2')).toEqual({ showName: 'Tides', season: '2' });
+  });
+
+  it('both shows are back, as they were, when the link is taken out', async () => {
+    const before = await published();
+    await edit('Tides', { tmdb_id: 10, seasons: links }, 5);
+    await scan();
+    await edit('Tides', { tmdb_id: 10 }, 10);
+    await scan();
+    const after = await published();
+    expect(Object.keys(after)).toEqual(['Tides', 'Tides Again']);
+    expect(after['Tides Again']).toEqual(before['Tides Again']);
+    expect(ids(after)).toEqual(ids(before));
+    expect(await locateSeason('Tides', '2')).toEqual({ showName: 'Tides', season: '2' });
+  });
+
+  it('a config that cannot be read does not take the show apart', async () => {
+    await edit('Tides', { tmdb_id: 10, seasons: links }, 5);
+    await scan();
+    await fs.writeFile(configFile('Tides'), '{ "tmdb_id": 10, "seasons": {');
+    const time = new Date(Date.now() + 10_000);
+    await fs.utimes(configFile('Tides'), time, time);
+    expect((await scan()).error).toBe(null);
+    expect(Object.keys(await published())).toEqual(['Tides']);
+  });
+
+  it('the other show is back when this one is gone from the library', async () => {
+    await edit('Tides', { tmdb_id: 10, seasons: links }, 5);
+    await scan();
+    await fs.rm(join(TV, 'Tides'), { recursive: true, force: true });
+    await scan();
+    expect(Object.keys(await published())).toEqual(['Tides Again']);
   });
 });

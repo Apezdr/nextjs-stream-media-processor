@@ -41,6 +41,7 @@ import {
   clearPayloadsAfterScan
 } from "./lib/mediaPayloadCache.mjs";
 import { tvManifestKeys, createManifestHandler } from "./lib/mediaManifest.mjs";
+import { inSeasonFolder } from "./lib/locateSeason.mjs";
 import { createGlobalJsonParser, mountMediaEntriesRoute } from "./lib/requestBodyParsers.mjs";
 import { redactUrlCredentials } from "./lib/spanRedaction.mjs";
 import { getAutoCaptionsConfigCached } from "./components/caption-generator/data-access/caption-config.mjs";
@@ -71,6 +72,7 @@ import { setupIdentityRoutes } from "./integrations/identity/routes.mjs";
 import { destroyPool } from "./lib/blurhash-pool.mjs";
 import { healMissingBlurhashSidecars } from "./lib/blurhashHealing.mjs";
 import { langMap } from "./utils/languageMap.mjs";
+import { placeSeasonFolders } from "./utils/seasonFolders.mjs";
 const logger = createCategoryLogger('main');
 const posterLogger = createPythonLogger('GeneratePosterCollage');
 const tmdbLogger   = createCategoryLogger('DownloadTMDBImages');
@@ -273,7 +275,7 @@ app.get("/frame/movie/:movieName/:timestamp{.:ext}", (req, res) =>
   handleFrameRequest(req, res, "movies")
 );
 
-app.get("/frame/tv/:showName/:season/:episode/:timestamp{.:ext}", (req, res) =>
+app.get("/frame/tv/:showName/:season/:episode/:timestamp{.:ext}", inSeasonFolder, (req, res) =>
   handleFrameRequest(req, res, "tv")
 );
 
@@ -484,6 +486,16 @@ async function readPayloadContext() {
   }
 }
 
+// The body is built again every few minutes, so what is wrong with a season's
+// folder is said when it changes, not each time.
+let lastSeasonFolderProblems = '';
+function reportSeasonFolderProblems(problems) {
+  const current = problems.join('\n');
+  if (current === lastSeasonFolderProblems) return;
+  lastSeasonFolderProblems = current;
+  problems.forEach((problem) => logger.warn(problem));
+}
+
 // The /media/tv and /media/movies bodies, built again only when their rows or
 // the autoCaptions settings change. See lib/mediaPayloadCache.mjs for when
 // they are dropped.
@@ -511,11 +523,13 @@ const tvPayloadCache = new MediaPayloadCache({
       isEmpty: () => isDatabaseEmpty("tv_shows"),
       scan: () => generateListTV(db, `${BASE_PATH}/tv`),
     });
-    const shows = await getTVShows();
+    const { shows, problems } = placeSeasonFolders(await getTVShows());
     await releaseDatabase(db);
+    reportSeasonFolderProblems(problems);
 
     // Build-time injection of auto-caption stubs (from the settings, not the
-    // rows, which is why a settings change drops the cache).
+    // rows, which is why a settings change drops the cache). After the seasons
+    // are placed: a stub's URL names the show and season a client knows.
     await injectTvStubs(shows, langMap);
     return shows;
   },
@@ -714,7 +728,7 @@ app.get("/videoClip/movie/:movieName", async (req, res) => {
   await handleVideoClipRequest(req, res, "movies", BASE_PATH);
 });
 
-app.get("/videoClip/tv/:showName/:season/:episode", async (req, res) => {
+app.get("/videoClip/tv/:showName/:season/:episode", inSeasonFolder, async (req, res) => {
   await handleVideoClipRequest(req, res, "tv", BASE_PATH);
 });
 

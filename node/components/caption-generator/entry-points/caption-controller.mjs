@@ -3,6 +3,7 @@ import { join, dirname, relative } from 'path';
 import PQueue from 'p-queue';
 import { createHash, randomUUID } from 'crypto';
 import { createCategoryLogger } from '../../../lib/logger.mjs';
+import { locateSeason } from '../../../lib/locateSeason.mjs';
 import { enqueueTask, TaskType, getTaskStatus } from '../../../lib/taskManager.mjs';
 import { getAutoCaptionsConfig, isLanguageEnabled } from '../data-access/caption-config.mjs';
 import { resolveTarget } from '../domain/target-resolver.mjs';
@@ -154,13 +155,20 @@ async function chooseAudioTrack(videoPath, langCode) {
  * Used by the track endpoint to decide whether to serve the file or enqueue.
  */
 export async function resolveRequest(req) {
+  let { mediaTitle, season } = req;
+  if (req.mediaType === 'tv') {
+    // The files may be in another show's folder than the one asked about.
+    const place = await locateSeason(decodeURIComponent(mediaTitle), season);
+    mediaTitle = encodeURIComponent(place.showName);
+    season = place.season;
+  }
   return resolveTarget({
     basePath: BASE_PATH,
     publicPrefix: PUBLIC_PREFIX,
     mediaType: req.mediaType,
-    mediaTitle: req.mediaTitle,
+    mediaTitle,
     langCode: req.language,
-    season: req.season,
+    season,
     episode: req.episode
   });
 }

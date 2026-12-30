@@ -72,7 +72,8 @@ jest.unstable_mockModule('../../lib/metadataGenerator.mjs', () => ({
   MetadataGenerator: class {},
 }));
 
-const { scanTVShows, sortSeasons } = await import('../../components/media-scanner/domain/tv-scanner.mjs');
+const { scanTVShows } = await import('../../components/media-scanner/domain/tv-scanner.mjs');
+const { sortSeasons } = await import('../../utils/seasonFolders.mjs');
 const sqliteDb = await import('../../sqliteDatabase.mjs');
 const { langMap } = await import('../../utils/languageMap.mjs');
 

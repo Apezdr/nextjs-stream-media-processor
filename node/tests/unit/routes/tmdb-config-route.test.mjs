@@ -1,8 +1,8 @@
 /**
  * PUT /api/admin/metadata/config with season links: a wrong one is the
  * request's fault, says what is wrong, and leaves the file as it was. Runs the
- * real router, auth middleware and config module; only the session lookup is
- * mocked.
+ * real router, auth middleware and config module; the session lookup and
+ * the library database, which this route does not use, are mocked.
  */
 
 import { describe, it, expect, jest, beforeAll, afterAll } from '@jest/globals';
@@ -13,6 +13,7 @@ import path from 'path';
 jest.unstable_mockModule('../../../middleware/sessionCache.mjs', () => ({
   sessionManager: { getSession: async () => ({ id: 'a', email: 'admin@test', admin: true, approved: true }) },
 }));
+jest.unstable_mockModule('../../../lib/locateSeason.mjs', () => ({ locateSeason: jest.fn() }));
 
 const library = await fs.mkdtemp(path.join(os.tmpdir(), 'tmdb-config-route-'));
 process.env.BASE_PATH = library;
@@ -39,7 +40,7 @@ const put = (config) => fetch(`http://127.0.0.1:${server.address().port}/api/adm
 
 describe('PUT /api/admin/metadata/config', () => {
   it('stores season links as sent', async () => {
-    const seasons = { 3: { tmdb_id: 33, season: 1, name: 'A Story' } };
+    const seasons = { 3: { tmdb_id: 33, season: 1, name: 'A Story' }, 4: { tmdb_id: 44, season: 2, folder: 'Other Show' } };
     expect((await put({ tmdb_id: 10, seasons })).status).toBe(200);
     expect((await stored()).seasons).toEqual(seasons);
   });

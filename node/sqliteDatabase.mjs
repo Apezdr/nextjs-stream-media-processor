@@ -272,7 +272,8 @@ export async function initializeSchema(dbType, db) {
         media_id TEXT,           -- stable identity; cache of the .mediaid.json sidecar
         first_seen TEXT,         -- when the folder entered the library; cache of the sidecar's firstSeen
         credits TEXT,            -- the show's published credits sidecar value, JSON (credits-sidecar.mjs)
-        credits_retry INTEGER    -- 1 when the show's or an episode's credits value is 'unreadable'
+        credits_retry INTEGER,   -- 1 when the show's or an episode's credits value is 'unreadable'
+        season_folders TEXT      -- seasons whose files are in another show's folder, JSON (utils/seasonFolders.mjs)
       );
     `);
 
@@ -561,6 +562,11 @@ export async function migrateToSchemaParityColumns(db) {
     ['movies',   'credits TEXT'],
     ['tv_shows', 'credits TEXT'],
     ['tv_shows', 'credits_retry INTEGER'],
+    // The show's seasons whose files are in another show's folder, as
+    // tmdb.config says (JSON; utils/tmdbConfig.mjs, getSeasonFolders). A row
+    // keeps only its own folder's seasons; utils/seasonFolders.mjs puts the
+    // shows together from this when they are published.
+    ['tv_shows', 'season_folders TEXT'],
   ];
   for (const [table, col] of columns) {
     try {
@@ -946,6 +952,9 @@ export async function getTVShows() {
         // The credits sidecar value, parsed; null for a row written before it
         // existed, which the builder publishes as no key at all.
         credits: safeJson(show.credits, null),
+        // Seasons whose files are in another show's folder. `seasons` never
+        // has them: utils/seasonFolders.mjs puts the shows together.
+        seasonFolders: safeJson(show.season_folders, {}),
         // Internal-only (G-5): raw pre-override TMDB payload. Never serialized
         // to /media/tv — the app.mjs handler allowlist drops it.
         pristineMetadata: show.pristine_metadata ?? null,
@@ -1280,6 +1289,9 @@ export async function getTVShowById(id) {
         // The credits sidecar value, parsed; null for a row written before it
         // existed, which the builder publishes as no key at all.
         credits: safeJson(show.credits, null),
+        // Seasons whose files are in another show's folder. `seasons` never
+        // has them: utils/seasonFolders.mjs puts the shows together.
+        seasonFolders: safeJson(show.season_folders, {}),
         // Internal-only (G-5): raw pre-override TMDB payload, opaque.
         pristineMetadata: show.pristine_metadata ?? null,
         // Internal-only (I-3): per-kind image download provenance, opaque.
@@ -1291,6 +1303,21 @@ export async function getTVShowById(id) {
       };
     }
     return null;
+  });
+}
+
+/**
+ * The seasons of a show whose files are in another show's folder, as the row
+ * has them (tmdbConfig.mjs, getSeasonFolders). Asked for on every frame, sprite
+ * and clip request, so it reads only that.
+ *
+ * @param {string} name
+ * @returns {Promise<Object<string, {folder: string, season: number}>>}
+ */
+export async function getTVShowSeasonFolders(name) {
+  return withDb("main", async (db) => {
+    const row = await withRetry(() => db.get('SELECT season_folders FROM tv_shows WHERE name = ?', [name]));
+    return safeJson(row?.season_folders, {});
   });
 }
 
@@ -1338,6 +1365,9 @@ export async function getTVShowByName(name) {
         // The credits sidecar value, parsed; null for a row written before it
         // existed, which the builder publishes as no key at all.
         credits: safeJson(show.credits, null),
+        // Seasons whose files are in another show's folder. `seasons` never
+        // has them: utils/seasonFolders.mjs puts the shows together.
+        seasonFolders: safeJson(show.season_folders, {}),
         // Internal-only (G-5): raw pre-override TMDB payload, opaque.
         pristineMetadata: show.pristine_metadata ?? null,
         // Internal-only (I-3): per-kind image download provenance, opaque.
@@ -1484,6 +1514,9 @@ const TV_SHOW_UPSERT_UPDATE = mediaUpsertUpdate('tv_shows', [
   // not list never reaches the save, so its row keeps what it had.
   ['credits', 'excluded.credits'],
   ['credits_retry', 'excluded.credits_retry'],
+  // Null is a tmdb.config that could not be read, which says nothing about the
+  // show's seasons: dropping them would take the show apart until it is mended.
+  ['season_folders', 'COALESCE(excluded.season_folders, tv_shows.season_folders)'],
 ]);
 
 // P-2: the missing directory_hash change-guard (vs. the movie upsert below) is
@@ -1516,7 +1549,8 @@ export async function insertOrUpdateTVShow(
   mediaId = null,
   firstSeen = null,
   credits = null,
-  creditsRetry = null
+  creditsRetry = null,
+  seasonFolders = null
 ) {
   return writeMediaTable("tv_shows", async (db) => {
     // Image cache-bust hashes are precomputed by the scanner from the SAME stat
@@ -1540,8 +1574,8 @@ export async function insertOrUpdateTVShow(
           poster_hash, poster_mtime, backdrop_hash, backdrop_mtime, logo_hash, logo_mtime,
           directory_hash, backdrop_focal, backdrop_focal_suggested, pristine_metadata,
           poster_source_url, backdrop_source_url, logo_source_url, payload_signature, media_id, first_seen,
-          credits, credits_retry
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          credits, credits_retry, season_folders
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(name) DO UPDATE SET
           ${TV_SHOW_UPSERT_UPDATE.set}
         WHERE ${TV_SHOW_UPSERT_UPDATE.changed}`,
@@ -1558,7 +1592,8 @@ export async function insertOrUpdateTVShow(
           mediaId,
           firstSeen,
           credits == null ? null : JSON.stringify(credits),
-          creditsRetry == null ? null : creditsRetry ? 1 : 0
+          creditsRetry == null ? null : creditsRetry ? 1 : 0,
+          seasonFolders == null ? null : JSON.stringify(seasonFolders)
         ]
       )
     );

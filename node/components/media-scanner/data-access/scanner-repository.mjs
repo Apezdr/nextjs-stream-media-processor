@@ -290,6 +290,8 @@ export async function saveMovie(
  * @param {boolean|null} [creditsRetry] - Whether the show's value or any
  *   episode's is `unreadable` (showCreditsNeedReread), so the next scan reads
  *   the show again though its directory did not change.
+ * @param {Object|null} [seasonFolders] - The seasons whose files are in another
+ *   show's folder (tmdbConfig.mjs, getSeasonFolders); null keeps what is stored
  * @returns {Promise<void>}
  */
 export async function saveTVShow(
@@ -316,7 +318,8 @@ export async function saveTVShow(
   mediaId = null,
   firstSeen = null,
   credits = null,
-  creditsRetry = null
+  creditsRetry = null,
+  seasonFolders = null
 ) {
   await insertOrUpdateTVShow(
     showName,
@@ -342,7 +345,8 @@ export async function saveTVShow(
     mediaId,
     firstSeen,
     credits,
-    creditsRetry
+    creditsRetry,
+    seasonFolders
   );
 }
 

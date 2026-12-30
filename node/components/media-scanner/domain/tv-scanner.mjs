@@ -53,7 +53,8 @@ import { getTVShowByName } from '../../../sqliteDatabase.mjs';
 import { refreshMissingEpisodes, isFrozenReason } from '../../../lib/metadataGenerator.mjs';
 import { refreshShowDetails } from '../../../lib/showDetailsRefresh.mjs';
 import { refreshDueSeasons } from '../../../lib/seasonDetailsRefresh.mjs';
-import { loadTmdbConfig, getTmdbConfigFilePath, isUpdateAllowed, hasMetadataOverrideKey } from '../../../utils/tmdbConfig.mjs';
+import { loadTmdbConfig, getTmdbConfigFilePath, isUpdateAllowed, hasMetadataOverrideKey, getSeasonFolders } from '../../../utils/tmdbConfig.mjs';
+import { sortSeasons } from '../../../utils/seasonFolders.mjs';
 import { resolveCooldownAction } from './cooldown-policy.mjs';
 import { detectBackdropFocal } from '../../../utils/backdropFocalDetector.mjs';
 import {
@@ -728,33 +729,6 @@ async function processSeason(season, showPath, showName, encodedShowName, prefix
 }
 
 /**
- * A show's seasons in the order they are stored and published: by season
- * number, then by folder name.
- *
- * The season tasks run concurrently, so `seasonsObj` is filled in the order
- * they finish. The number alone ties for every folder without one
- * ("Specials", "Extras") and for "Season 0", and for "Season 1" next to
- * "Season 01"; a stable sort would keep the finish order for those, and the
- * stored seasons JSON would differ from one reprocess to the next, moving the
- * show's row, tv_shows' generation and the /media/tv ETag. The folder name
- * breaks every tie (the keys are unique), compared by code unit so the order
- * does not depend on the locale either.
- *
- * @param {Object<string, Object>} seasonsObj - Season folder name -> season data
- * @returns {Object<string, Object>}
- */
-export function sortSeasons(seasonsObj) {
-  const numberKey = (name) => name.match(/\d+/)?.[0].padStart(3, '0') || '000';
-  return Object.fromEntries(
-    Object.entries(seasonsObj).sort(([a], [b]) => {
-      const byNumber = numberKey(a).localeCompare(numberKey(b));
-      if (byNumber !== 0) return byNumber;
-      return a < b ? -1 : a > b ? 1 : 0;
-    })
-  );
-}
-
-/**
  * Scan and process all TV shows in a directory
  * @param {Object} db - Database instance
  * @param {string} dirPath - Directory path to scan
@@ -912,8 +886,12 @@ export async function scanTVShows(db, dirPath, prefixPath, basePath, langMap, is
       // means the freeze state is unknown, so no TMDB write paths (images
       // gate, episode backfill) may open off assumed defaults.
       let tmdbConfig;
+      // The seasons in other shows' folders. Null when the config cannot be
+      // read: the row keeps what it has.
+      let seasonsElsewhere = null;
       try {
         tmdbConfig = await loadTmdbConfig(tmdbConfigPath);
+        seasonsElsewhere = getSeasonFolders(tmdbConfig);
       } catch (err) {
         logger.warn(`Unusable tmdb.config for ${showName}, treating as frozen this pass: ${err.message}`);
         tmdbConfig = { update_metadata: false, backdrop_focal: null };
@@ -1406,7 +1384,8 @@ export async function scanTVShows(db, dirPath, prefixPath, basePath, langMap, is
         // The DURABLE date only — see the matching note in movie-scanner.mjs.
         showIdentity.durableFirstSeen,
         showCredits,
-        showCreditsNeedReread(showCredits, sortedSeasons)
+        showCreditsNeedReread(showCredits, sortedSeasons),
+        seasonsElsewhere
       );
 
       // Immediately regenerate the metadata hash using the fresh data just saved.

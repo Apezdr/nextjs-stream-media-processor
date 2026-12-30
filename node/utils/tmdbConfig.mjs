@@ -37,8 +37,9 @@ export class InvalidTmdbConfigError extends Error {
   }
 }
 
-const SEASON_LINK_KEYS = new Set(['tmdb_id', 'season', 'name']);
+const SEASON_LINK_KEYS = new Set(['tmdb_id', 'season', 'name', 'folder']);
 const isPlainObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+const isFolderName = (value) => typeof value === 'string' && Boolean(value.trim()) && !/[\\/]/.test(value) && !/^\.+$/.test(value);
 
 /**
  * Load TMDB configuration from tmdb.config file
@@ -334,6 +335,7 @@ function assertSeasonLinks(seasons) {
     if (!Number.isInteger(link.tmdb_id) || link.tmdb_id <= 0) refuse(`season ${seasonNumber} needs a tmdb_id`);
     if (!Number.isInteger(link.season) || link.season < 0) refuse(`season ${seasonNumber} needs the season it is in TMDB series ${link.tmdb_id}`);
     if (link.name !== undefined && (typeof link.name !== 'string' || !link.name.trim())) refuse(`season ${seasonNumber} has an empty name`);
+    if (link.folder !== undefined && !isFolderName(link.folder)) refuse(`season ${seasonNumber} needs the name of a show's folder, not a path`);
   }
 }
 
@@ -422,7 +424,9 @@ export function isUpdateAllowed(config) {
  *
  *   "seasons": { "3": { "tmdb_id": 33, "season": 1, "name": "Salt and Ash" } }
  *
- * `name` is optional; without it the season takes its name from TMDB.
+ * `name` is optional; without it the season takes its name from TMDB. So is
+ * `folder`: another show's folder, when that is where the season's files are
+ * (getSeasonFolders).
  *
  * @param {Object} config - TMDB configuration object
  * @returns {Array<{seasonNumber: number, tmdbId: number, tmdbSeason: number, name?: string}>}
@@ -433,6 +437,23 @@ export function getSeasonLinks(config) {
       seasonNumber: Number(seasonNumber), tmdbId: link.tmdb_id, tmdbSeason: link.season, name: link.name,
     }))
     .sort((a, b) => a.seasonNumber - b.seasonNumber);
+}
+
+/**
+ * The seasons of a show whose files are in another show's folder, by season
+ * number: season `season` of `folder`. One number says where the season is in
+ * both places, because a show's folder numbers its seasons as its TMDB entry
+ * does (seasonFolders.mjs shows them together).
+ *
+ * @param {Object} config - TMDB configuration object
+ * @returns {Object<string, {folder: string, season: number}>}
+ */
+export function getSeasonFolders(config) {
+  return Object.fromEntries(
+    Object.entries(config.seasons ?? {})
+      .filter(([, link]) => link.folder)
+      .map(([seasonNumber, { folder, season }]) => [seasonNumber, { folder, season }])
+  );
 }
 
 /**
