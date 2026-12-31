@@ -21,9 +21,6 @@
 
 import os from 'os';
 import { fileExists, getCachedClipPath } from './utils/utils.mjs';
-import { resolveMovieVideo, resolveEpisodeVideo, findEpisodeEntry } from './utils/mediaResolution.mjs';
-import { getTVShowByName, getMovieByName } from './sqliteDatabase.mjs';
-import { getInfo } from './infoManager.mjs';
 import { createCategoryLogger } from './lib/logger.mjs';
 import {
   resolveClipCodec,
@@ -34,14 +31,15 @@ import {
 } from './utils/clipCodec.mjs';
 import { createClipJobRunner } from './utils/clipJobs.mjs';
 import { ORIGINAL_CLIP_SUFFIX } from './utils/clipCache.mjs';
-import { sendFileWithRanges } from './utils/rangeFile.mjs';
 import {
-  tracksFromScanMetadata,
-  trackInLanguage,
-  preferredAudioLanguageFromEnvironment,
-} from './utils/audioTracks.mjs';
+  ClipNotFoundError,
+  describeSource,
+  failedRecently,
+  findClipSource,
+  rememberFailure,
+  sendClip,
+} from './clipRequest.mjs';
 import {
-  probeClipSource,
   canCopyOriginal,
   transcodeClip,
   copyOriginalClip,
@@ -70,50 +68,11 @@ const VIDEO_CLIP_VERSION = 2;
 //      is no longer copied.
 const ORIGINAL_CLIP_VERSION = 3;
 
-let warnedAboutAudioLanguage = false;
-
-/**
- * Which of the file's audio streams a clip carries, as a position among them
- * (0 is the first).
- *
- * The first, unless the deployment names a language it prefers
- * (PREFERRED_AUDIO_LANGUAGE) and the file has an ordinary track tagged with
- * it. A release is as likely to put a dub first as the original, so "the first
- * track" is whatever the release group chose; a deployment that knows what its
- * viewers speak can say so. With nothing set nothing is assumed, and a clip is
- * what it always was.
- *
- * Read from the scanner's record of the file (the .info sidecar), which every
- * request already loads, so the choice is known before the cache is looked in
- * and costs no probe.
- *
- * @param {Object} info - getInfo() of the video
- * @returns {number}
- */
-function clipAudioTrack(info) {
-  const { language, invalid } = preferredAudioLanguageFromEnvironment(process.env.PREFERRED_AUDIO_LANGUAGE);
-  if (invalid && !warnedAboutAudioLanguage) {
-    warnedAboutAudioLanguage = true;
-    logger.warn(
-      `Ignoring PREFERRED_AUDIO_LANGUAGE="${process.env.PREFERRED_AUDIO_LANGUAGE}": ` +
-      'it must be a language code such as en, de or ja'
-    );
-  }
-  if (!language) return 0;
-
-  // Null for a sidecar that does not record each track's language: the first track.
-  const tracks = tracksFromScanMetadata(info.additionalMetadata);
-  return trackInLanguage(tracks, language)?.index ?? 0;
-}
-
 const MAX_CLIP_DURATION = 600; // 10 minutes
 
 // An original-quality clip keeps the source's bitrate: two minutes of a UHD
 // remux is already about 1 GB in the cache. The TV app asks for 50 s.
 const MAX_ORIGINAL_CLIP_DURATION = 120;
-
-const CLIP_CONTENT_TYPE = 'video/mp4';
-const CLIP_CACHE_CONTROL = 'public, max-age=31536000'; // 1 year
 
 /**
  * How many clips may be encoded at once. VIDEO_CLIP_CONCURRENCY sets it;
@@ -136,52 +95,6 @@ function transcodeConcurrency() {
 // run for most of a minute.
 const transcodeJobs = createClipJobRunner({ concurrency: transcodeConcurrency() });
 const copyJobs = createClipJobRunner({ concurrency: 2 });
-
-// Probe results by source identity (info.uuid), so a burst of requests for a
-// clip that is not cached yet runs ffprobe once, not once each. Holds promises;
-// a failed probe is forgotten so the next request tries again.
-const SOURCE_MEMO_LIMIT = 500;
-const sourceMemo = new Map();
-
-function describeSource({ videoPath, sourceId }) {
-  let pending = sourceMemo.get(sourceId);
-  if (!pending) {
-    pending = probeClipSource(videoPath);
-    sourceMemo.set(sourceId, pending);
-    pending.catch(() => {
-      if (sourceMemo.get(sourceId) === pending) sourceMemo.delete(sourceId);
-    });
-    if (sourceMemo.size > SOURCE_MEMO_LIMIT) {
-      sourceMemo.delete(sourceMemo.keys().next().value); // oldest entry
-    }
-  }
-  return pending;
-}
-
-// A way of making a clip that has a fallback (a stream copy, a GPU encode) is
-// not tried again for a while once it has failed for that clip. The TV app
-// asks for the same clip every time its banner comes round, and without this
-// each of those requests would run (and log) the same failing ffmpeg before
-// falling back.
-const RETRY_FAILED_AFTER_MS = 10 * 60 * 1000;
-const RECENT_FAILURE_LIMIT = 500;
-const recentFailures = new Map(); // cache key -> time it may be tried again
-
-function failedRecently(cacheKey) {
-  const retryAt = recentFailures.get(cacheKey);
-  if (retryAt === undefined) return false;
-  if (Date.now() < retryAt) return true;
-  recentFailures.delete(cacheKey);
-  return false;
-}
-
-function rememberFailure(cacheKey) {
-  recentFailures.delete(cacheKey); // re-insert, so the map stays in age order
-  recentFailures.set(cacheKey, Date.now() + RETRY_FAILED_AFTER_MS);
-  if (recentFailures.size > RECENT_FAILURE_LIMIT) {
-    recentFailures.delete(recentFailures.keys().next().value); // oldest entry
-  }
-}
 
 /** The start of a clip's cache name, for the kind of clip that has this version. */
 const clipKey = (clip, version) => `${clip.keyBase}-v${version}${clip.audioKey}`;
@@ -264,46 +177,6 @@ async function supportedCodecValues() {
   return CLIP_CODEC_VALUES.filter((value) => value !== 'av1' || av1);
 }
 
-/** The title the request names is not in the library. Answered with a 404. */
-class ClipNotFoundError extends Error {}
-
-/**
- * Find the video file a clip request is about.
- * @returns {Promise<{ title: string, videoPath: string|null }>}
- * @throws {ClipNotFoundError} when the movie, show or episode is unknown
- */
-async function resolveClipMedia(type, params, basePath) {
-  if (type === 'movies') {
-    const { movieName } = params;
-    const movieData = await getMovieByName(movieName);
-    if (!movieData) {
-      throw new ClipNotFoundError(`Movie not found: ${movieName}`);
-    }
-    const videoRef = await resolveMovieVideo({ basePath, movieName });
-    return { title: movieData.name, videoPath: videoRef?.path ?? null };
-  }
-
-  const { showName, season, episode } = params;
-  const showData = await getTVShowByName(showName);
-  if (!showData) {
-    throw new ClipNotFoundError(`Show not found: ${showName}`);
-  }
-
-  const entry = findEpisodeEntry(showData, season, episode);
-  if (!entry) {
-    throw new ClipNotFoundError(`Episode not found: ${showName} - Season ${season} Episode ${episode}`);
-  }
-
-  const videoRef = await resolveEpisodeVideo({
-    basePath,
-    showName,
-    season,
-    episode,
-    preferFilename: entry.episode.filename,
-  });
-  return { title: showData.name, videoPath: videoRef?.path ?? null };
-}
-
 /**
  * Wait for the job that makes a clip, as one of possibly several requests
  * waiting on it. If this request's client disconnects first, it leaves the job
@@ -334,14 +207,6 @@ async function waitForClip(res, jobs, cacheKey, produce) {
   }
   return !clientGone;
 }
-
-/** Send a cached clip, and record the use: the cache evicts by it (utils/clipCache.mjs). */
-const sendClip = (req, res, cachedPath) =>
-  sendFileWithRanges(req, res, cachedPath, {
-    contentType: CLIP_CONTENT_TYPE,
-    cacheControl: CLIP_CACHE_CONTROL,
-    touchAccessTime: true,
-  });
 
 /** Answer 400 if the clip runs past the end of the source. */
 function rejectIfPastEnd(res, clip, source) {
@@ -526,39 +391,19 @@ export async function handleVideoClipRequest(req, res, type, basePath) {
       return res.status(400).send(`Unsupported quality. Supported values: ${CLIP_QUALITY_VALUES.join(', ')}.`);
     }
 
-    const { title, videoPath } = await resolveClipMedia(type, req.params, basePath);
-
-    // Check if video file exists
-    if (!videoPath || !(await fileExists(videoPath))) {
+    const target = await findClipSource(type, req.params, basePath);
+    if (!target) {
       return res.status(404).send('Video not found.');
     }
 
-    // The file's identity, not its path or title: replacing a video in place
-    // rotates the uuid (infoManager.mjs), which retires every clip cut from
-    // the old file.
-    const info = await getInfo(videoPath);
-    if (!info?.uuid) {
-      throw new Error(`No uuid in the .info sidecar of ${videoPath}`);
-    }
-
-    // A clip with another audio track is another file. The first track adds
-    // nothing to the name, so every clip made before the track was chosen
-    // (always the first) is still found.
-    const audioTrack = clipAudioTrack(info);
-    const audioKey = audioTrack === 0 ? '' : `-a${audioTrack}`;
-
     const clip = {
-      title,
-      videoPath,
-      sourceId: info.uuid,
+      ...target,
       start,
       end,
       duration: end - start,
       quality,
       encoders,
-      audioTrack,
-      audioKey,
-      keyBase: `${title}-key_${info.uuid}-start_${start}-end_${end}`,
+      keyBase: `${target.title}-key_${target.sourceId}-start_${start}-end_${end}`,
     };
 
     if (useOriginalVideo && (await serveOriginalClip(req, res, clip))) {

@@ -47,6 +47,7 @@ import { redactUrlCredentials } from "./lib/spanRedaction.mjs";
 import { getAutoCaptionsConfigCached } from "./components/caption-generator/data-access/caption-config.mjs";
 import { checkAutoSync, updateLastSyncTime, initializeIndexes } from "./database.mjs";
 import { handleVideoClipRequest } from "./videoHandler.mjs";
+import { handleClipFileRequest } from "./clipFileHandler.mjs";
 import { sweepClipTempFiles } from "./ffmpeg/clipEncode.mjs";
 import { sweepClipCache } from "./utils/clipCache.mjs";
 import { generateFrame, parseFrameTimestamp, FrameOutOfRangeError } from "./ffmpeg/frame.mjs";
@@ -732,6 +733,15 @@ app.get("/videoClip/tv/:showName/:season/:episode", inSeasonFolder, async (req, 
   await handleVideoClipRequest(req, res, "tv", BASE_PATH);
 });
 
+// The same, for a viewer who is waiting: sent while the clip is made
+app.get("/videoClip/movie/:movieName/clip.mp4", async (req, res) => {
+  await handleClipFileRequest(req, res, "movies", BASE_PATH);
+});
+
+app.get("/videoClip/tv/:showName/:season/:episode/clip.mp4", inSeasonFolder, async (req, res) => {
+  await handleClipFileRequest(req, res, "tv", BASE_PATH);
+});
+
 let isScanning = false;
 
 async function runGenerateList() {
@@ -1083,7 +1093,7 @@ app.get('/', (req, res) => {
       },
       clips: {
         description: 'Video clip generation',
-        routes: ['/videoClip/movie/:movieName', '/videoClip/tv/:showName/:season/:episode']
+        routes: ['/videoClip/movie/:movieName', '/videoClip/tv/:showName/:season/:episode', '/videoClip/movie/:movieName/clip.mp4', '/videoClip/tv/:showName/:season/:episode/clip.mp4']
       },
       processes: {
         description: 'Process tracking',
@@ -1153,7 +1163,9 @@ app.use((req, res, next) => {
       description: 'Video clip endpoints',
       endpoints: [
         '/videoClip/movie/:movieName - Generate movie clip',
-        '/videoClip/tv/:showName/:season/:episode - Generate TV clip'
+        '/videoClip/tv/:showName/:season/:episode - Generate TV clip',
+        '/videoClip/movie/:movieName/clip.mp4 - Movie clip, sent while it is made',
+        '/videoClip/tv/:showName/:season/:episode/clip.mp4 - TV clip, sent while it is made'
       ]
     },
     '/processes': {

@@ -20,6 +20,9 @@
 //              keyframe, so it begins on the last one at or before the requested
 //              time. The TV app asks for this one (?useOriginalVideo=true).
 //
+// Either can also be sent while it is made, for a viewer who waits for it: see
+// growingClip.mjs.
+//
 // The argument builders are pure, so the exact command lines are unit-tested.
 // Both were run against production titles on 2026-10-04: a 1080p AVC remux,
 // 2160p HDR10 (WEB-DL and remux), Dolby Vision Profile 5, and a UHD remux with
@@ -30,6 +33,7 @@ import { promisify } from 'util';
 import { promises as fs } from 'fs';
 import { dirname, join } from 'path';
 import { randomUUID } from 'crypto';
+import { availableParallelism } from 'os';
 import { createCategoryLogger } from '../lib/logger.mjs';
 import { executeFFmpeg } from './ffmpeg.mjs';
 import { withClipGenerationSpan } from './videoTracer.mjs';
@@ -246,10 +250,10 @@ const VIDEO_ENCODER_ARGS = Object.freeze({
   //             size. More encoder threads did not close that gap.
   //   crf with a bitrate ceiling: at the default level a 50 s clip stays under
   //             ~13 MB however grainy the film.
-  libx264: (settings) => [
+  libx264: (settings, threads) => [
     '-c:v', 'libx264',
     '-preset', 'veryfast',
-    '-x264-params', 'subme=1',
+    '-x264-params', threads ? `subme=1:threads=${threads}:sync-lookahead=0` : 'subme=1',
     '-crf', String(settings.crf),
     '-maxrate', settings.maxrate,
     '-bufsize', settings.bufsize,
@@ -343,11 +347,35 @@ const BT709_TAGS = Object.freeze([
   '-color_range', 'tv',
 ]);
 
-const MP4_OUTPUT_FLAGS = Object.freeze([
+/** A whole file with its index at the front, which ffmpeg can only write once it has all of it. */
+const fileOutput = (outputPath) => [
   '-max_muxing_queue_size', '9999',
   '-movflags', '+faststart',
   '-f', 'mp4', // the temp file's extension says nothing, so name the muxer
+  outputPath,
+];
+
+/**
+ * A file that can be played while it is written: a header, then half a second
+ * at a time. `delay_moov` holds the header back until the first pictures are
+ * there, because a source that lists no HEVC parameter sets in its own header
+ * has them only in those.
+ */
+const GROWING_OUTPUT = Object.freeze([
+  '-max_muxing_queue_size', '9999',
+  '-movflags', '+delay_moov+default_base_moof+frag_keyframe',
+  '-frag_duration', '500000',
+  '-f', 'mp4', 'pipe:1',
 ]);
+
+/**
+ * Threads for a clip somebody watches while it is made. Every thread of a
+ * decoder or encoder holds a picture back, so on a machine with many the first
+ * one comes late: measured on 72, 3.1 s to the first half second of a 2160p HDR
+ * episode without these limits and 2.8 s with them.
+ */
+const GROWING_DECODE_THREADS = 16;
+const GROWING_ENCODE_THREADS = 8;
 
 /** Stamp frames as BT.2020 with the given transfer, for a source whose own tags are missing or partial. */
 const bt2020Tags = (transfer) =>
@@ -536,7 +564,7 @@ export function buildClipVideoFilter(source, pipeline, quality = DEFAULT_CLIP_QU
  * @param {keyof typeof CLIP_QUALITIES} [params.quality]
  * @param {keyof typeof CLIP_ENCODERS} [params.encoder]
  * @param {number} [params.audioTrack] - Which of the file's audio streams (0 is the first)
- * @param {string} params.outputPath
+ * @param {string} [params.outputPath] - Left out: to stdout, playable while it is made (libx264 only)
  * @returns {string[]}
  */
 export function buildTranscodeArgs({
@@ -551,19 +579,21 @@ export function buildTranscodeArgs({
   outputPath,
 }) {
   const level = CLIP_QUALITIES[quality];
+  const growing = outputPath === undefined;
+  const threads = (most) => Math.min(most, availableParallelism());
   return [
     ...QUIET_FLAGS,
     ...(pipeline === 'libplacebo' ? DOVI_RESHAPE_INPUT_ARGS : []),
+    ...(growing ? ['-threads', String(threads(GROWING_DECODE_THREADS))] : []),
     '-ss', seconds(start),
     '-i', videoPath,
     '-t', seconds(duration),
     ...streamSelection(audioTrack),
     '-vf', buildClipVideoFilter(source, pipeline, quality, encoder),
-    ...VIDEO_ENCODER_ARGS[encoder](level[encoder]),
+    ...VIDEO_ENCODER_ARGS[encoder](level[encoder], growing ? threads(GROWING_ENCODE_THREADS) : undefined),
     ...(pipeline === 'none' ? [] : BT709_TAGS),
     ...aacArgs(level.audioBitrate),
-    ...MP4_OUTPUT_FLAGS,
-    outputPath,
+    ...(growing ? GROWING_OUTPUT : fileOutput(outputPath)),
   ];
 }
 
@@ -605,16 +635,17 @@ export function canCopyOriginal(source) {
  * @param {number} params.duration
  * @param {number} params.startTime    - ClipSource.startTime
  * @param {number|null} params.keyframeTime - From probeKeyframeAtOrBefore
+ * @param {number} [params.maxLead] - How far before the start it may be, in seconds
  * @returns {{ seekTo: number, length: number }|null} null when the keyframe is unusable
  */
-export function planOriginalCopy({ start, duration, startTime, keyframeTime }) {
+export function planOriginalCopy({ start, duration, startTime, keyframeTime, maxLead = MAX_KEYFRAME_LEAD_SECONDS }) {
   if (keyframeTime === null || !Number.isFinite(keyframeTime)) return null;
 
   // A first keyframe a moment after the start is normal (B-frame delay); one
   // further away than a second, or a GOP longer than the limit, is not.
   const requested = startTime + start;
   const lead = requested - keyframeTime;
-  if (lead < -1 || lead > MAX_KEYFRAME_LEAD_SECONDS) return null;
+  if (lead < -1 || lead > maxLead) return null;
 
   const seekTo = keyframeTime + KEYFRAME_SEEK_MARGIN_SECONDS;
   const length = requested + duration - seekTo;
@@ -642,7 +673,7 @@ export function planOriginalCopy({ start, duration, startTime, keyframeTime }) {
  * @param {ClipSource} params.source
  * @param {{ seekTo: number, length: number }} params.plan - From planOriginalCopy
  * @param {number} [params.audioTrack] - Which of the file's audio streams (0 is the first)
- * @param {string} params.outputPath
+ * @param {string} [params.outputPath] - Left out: to stdout, playable while it is made
  * @returns {string[]}
  */
 export function buildOriginalArgs({ videoPath, source, plan, audioTrack = 0, outputPath }) {
@@ -658,8 +689,7 @@ export function buildOriginalArgs({ videoPath, source, plan, audioTrack = 0, out
     ...(source.codec === 'hevc' ? ['-bsf:v', 'hevc_mp4toannexb', '-tag:v', 'hev1'] : []),
     ...aacArgs('192k'),
     '-avoid_negative_ts', 'make_zero',
-    ...MP4_OUTPUT_FLAGS,
-    outputPath,
+    ...(outputPath === undefined ? GROWING_OUTPUT : fileOutput(outputPath)),
   ];
 }
 
@@ -670,9 +700,10 @@ export function buildOriginalArgs({ videoPath, source, plan, audioTrack = 0, out
  *
  * @param {string} videoPath
  * @param {number} time - Timestamp in seconds
+ * @param {{ signal?: AbortSignal, timeout?: number }} [limits] - When to stop looking; no limit unless given
  * @returns {Promise<number|null>} null when ffprobe reports no frame
  */
-export async function probeKeyframeAtOrBefore(videoPath, time) {
+export async function probeKeyframeAtOrBefore(videoPath, time, limits = {}) {
   const { stdout } = await execFileAsync('ffprobe', [
     '-v', 'error',
     '-select_streams', 'V:0',
@@ -681,7 +712,7 @@ export async function probeKeyframeAtOrBefore(videoPath, time) {
     '-of', 'csv=p=0',
     '-read_intervals', `${seconds(time)}%+#1`,
     videoPath,
-  ]);
+  ], limits);
   const keyframeTime = parseFloat(stdout);
   return Number.isFinite(keyframeTime) ? keyframeTime : null;
 }
@@ -689,8 +720,8 @@ export async function probeKeyframeAtOrBefore(videoPath, time) {
 // Backstops for an ffmpeg that stops making progress (a stalled mount, a hung
 // GPU). Generous: a 2160p remux decodes at about real time on the production
 // host, and a host without a GPU tone-maps on the CPU.
-const transcodeTimeoutMs = (duration) => (120 + duration * 10) * 1000;
-const copyTimeoutMs = (duration) => (60 + duration * 2) * 1000;
+export const transcodeTimeoutMs = (duration) => (120 + duration * 10) * 1000;
+export const copyTimeoutMs = (duration) => (60 + duration * 2) * 1000;
 
 /** How long opening a finished clip may take. It reads the index and one picture. */
 const OPEN_CHECK_TIMEOUT_MS = 15_000;
@@ -707,7 +738,7 @@ const OPEN_CHECK_TIMEOUT_MS = 15_000;
  * @returns {Promise<void>}
  * @throws {Error} when the clip does not open or its first picture does not decode
  */
-async function assertClipOpens(clipPath) {
+export async function assertClipOpens(clipPath) {
   let firstPicture;
   try {
     ({ stdout: firstPicture } = await execFileAsync(

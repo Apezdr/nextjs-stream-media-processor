@@ -55,6 +55,15 @@ describe('clips nobody uses any more', () => {
     expect(await left()).toEqual(['watched-h264-high.mp4']);
   });
 
+  it('keeps a clip made for whoever was waiting for two days as well, encoded or copied', async () => {
+    await clip('new-v1-h264-file.mp4', { made: 6 * DAY, used: 25 * HOUR });
+    await clip('old-v1-h264-file.mp4', { made: 6 * DAY, used: 49 * HOUR });
+    await clip('old-v1-copy-file.mp4', { made: 6 * DAY, used: 49 * HOUR });
+
+    await sweep();
+    expect(await left()).toEqual(['new-v1-h264-file.mp4']);
+  });
+
   it('keeps an original-quality copy for two days after its last use', async () => {
     // Last night's clip, looked for a little later tonight.
     await clip('last-night-original.mp4', { made: 6 * DAY, used: 25 * HOUR });

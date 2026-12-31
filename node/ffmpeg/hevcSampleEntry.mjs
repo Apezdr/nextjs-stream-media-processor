@@ -147,39 +147,72 @@ async function readMoov(handle) {
  * takes up the second header there and stops converting the pictures to the form
  * MP4 stores them in, so nothing after that point can be decoded.
  *
- * @param {string} filePath - A finished MP4 with an HEVC track
- * @returns {Promise<void>}
+ * @param {Buffer} moov - The payload of a `moov` box, changed in place
+ * @returns {{ start: number, end: number }} The part of it that changed
  * @throws {Error} when there is no HEVC track, it has more than one sample
  *   entry, or its header lacks a VPS, SPS or PPS
+ */
+export function declareHvc1(moov) {
+  const entry = findHevcSampleEntry(moov);
+  if (!entry) throw new Error('The clip has no HEVC track');
+  if (entry.entryCount !== 1) {
+    throw new Error(`The clip's HEVC track has ${entry.entryCount} sample entries, and only one can be served`);
+  }
+
+  const arrays = entry.record ? listRecordArrays(moov, entry.record) : [];
+  const missing = Object.entries(PARAMETER_SETS)
+    .filter(([, nalType]) => !arrays.some((array) => array.nalType === nalType && array.count > 0))
+    .map(([name]) => name);
+  if (missing.length > 0) {
+    throw new Error(`The clip's HEVC header lists no ${missing.join(', ')}, so no player could open it`);
+  }
+
+  moov.write('hvc1', entry.typeAt, FOURCC_BYTES, 'latin1');
+  // `hvc1` also has to declare each kind of parameter set complete (ISO 14496-15).
+  for (const array of arrays) {
+    if (Object.values(PARAMETER_SETS).includes(array.nalType)) {
+      moov[array.headerAt] |= ARRAY_COMPLETE;
+    }
+  }
+  return { start: entry.typeAt, end: entry.record.end };
+}
+
+/**
+ * declareHvc1 for a finished file.
+ *
+ * @param {string} filePath - A finished MP4 with an HEVC track
+ * @returns {Promise<void>}
+ * @throws {Error} as declareHvc1
  */
 export async function relabelAsHvc1(filePath) {
   const handle = await fs.open(filePath, 'r+');
   try {
     const { payload, offset } = await readMoov(handle);
-    const entry = findHevcSampleEntry(payload);
-    if (!entry) throw new Error('The clip has no HEVC track');
-    if (entry.entryCount !== 1) {
-      throw new Error(`The clip's HEVC track has ${entry.entryCount} sample entries, and only one can be served`);
-    }
-
-    const arrays = entry.record ? listRecordArrays(payload, entry.record) : [];
-    const missing = Object.entries(PARAMETER_SETS)
-      .filter(([, nalType]) => !arrays.some((array) => array.nalType === nalType && array.count > 0))
-      .map(([name]) => name);
-    if (missing.length > 0) {
-      throw new Error(`The clip's HEVC header lists no ${missing.join(', ')}, so no player could open it`);
-    }
-
-    payload.write('hvc1', entry.typeAt, FOURCC_BYTES, 'latin1');
-    // `hvc1` also has to declare each kind of parameter set complete (ISO 14496-15).
-    for (const array of arrays) {
-      if (Object.values(PARAMETER_SETS).includes(array.nalType)) {
-        payload[array.headerAt] |= ARRAY_COMPLETE;
-      }
-    }
-    const length = entry.record.end - entry.typeAt;
-    await handle.write(payload, entry.typeAt, length, offset + entry.typeAt);
+    const { start, end } = declareHvc1(payload);
+    await handle.write(payload, start, end - start, offset + start);
   } finally {
     await handle.close();
   }
+}
+
+/**
+ * Where the `moov` payload lies in the first bytes of an MP4 that is still
+ * arriving.
+ *
+ * @param {Buffer} bytes - The file from its start
+ * @returns {{ start: number, end: number }|null} null while it is not all there
+ * @throws {Error} when there is media, or more of an index than any clip has, before the end of it
+ */
+export function findArrivingMoov(bytes) {
+  let at = 0;
+  while (at + BOX_HEADER_BYTES <= bytes.length) {
+    const size = bytes.readUInt32BE(at);
+    const type = bytes.toString('latin1', at + 4, at + BOX_HEADER_BYTES);
+    if (type === 'mdat' || type === 'moof') throw new Error('The clip has media ahead of its index (moov box)');
+    if (size < BOX_HEADER_BYTES || size > MAX_MOOV_BYTES) throw new Error(`The clip begins with a ${type} box of ${size} bytes`);
+    if (at + size > bytes.length) return null;
+    if (type === 'moov') return { start: at + BOX_HEADER_BYTES, end: at + size };
+    at += size;
+  }
+  return null;
 }

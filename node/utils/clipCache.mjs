@@ -28,7 +28,7 @@ export const ENCODED_CLIP_MAX_IDLE_MS = 30 * 24 * HOUR_MS;
  * megabytes. Two days cover a clip that comes round every evening, if not at
  * the same hour.
  */
-export const ORIGINAL_CLIP_MAX_IDLE_MS = 48 * HOUR_MS;
+export const QUICK_CLIP_MAX_IDLE_MS = 48 * HOUR_MS;
 
 /**
  * The size limit leaves a clip this recently used alone, whatever the size of
@@ -42,7 +42,15 @@ export const DEFAULT_CLIP_CACHE_MAX_GB = 10;
 /** How videoHandler.mjs ends the name of an original-quality copy, before the extension. */
 export const ORIGINAL_CLIP_SUFFIX = '-original';
 
-const isOriginalClip = (name) => parse(name).name.endsWith(ORIGINAL_CLIP_SUFFIX);
+/**
+ * How clipFileHandler.mjs ends the name of a clip it made for whoever was
+ * waiting. Each is quick to make again, and most are of a moment only one viewer
+ * was at, so they go as copies do.
+ */
+export const CLIP_FILE_SUFFIX = '-file';
+
+const isQuickToMake = (name) =>
+  [ORIGINAL_CLIP_SUFFIX, CLIP_FILE_SUFFIX].some((suffix) => parse(name).name.endsWith(suffix));
 
 // The sweep asks for the limit every ten minutes; a bad value is worth one warning.
 let warnedLimitValue = null;
@@ -103,14 +111,14 @@ async function listClips(directory) {
     try {
       const stats = await fs.stat(path);
       if (!stats.isFile()) continue;
-      const isCopy = isOriginalClip(name);
+      const quick = isQuickToMake(name);
       clips.push({
         name,
         path,
         size: stats.size,
         lastUsed: lastUse(stats),
-        isCopy,
-        maxIdle: isCopy ? ORIGINAL_CLIP_MAX_IDLE_MS : ENCODED_CLIP_MAX_IDLE_MS,
+        quick,
+        maxIdle: quick ? QUICK_CLIP_MAX_IDLE_MS : ENCODED_CLIP_MAX_IDLE_MS,
       });
     } catch (error) {
       if (error.code !== 'ENOENT') failures.add(name, error);
@@ -122,8 +130,8 @@ async function listClips(directory) {
 
 /**
  * Remove the clips nobody has used for long enough. Then, if what is left is
- * over the size limit, remove more until it is not: copies before encoded clips,
- * and the ones used longest ago first.
+ * over the size limit, remove more until it is not: the ones quick to make again
+ * before encoded clips, and the ones used longest ago first.
  *
  * @param {string} directory
  * @param {Object} [options]
@@ -176,7 +184,7 @@ export async function sweepClipCache(directory, { maxBytes = clipCacheMaxBytes()
   }
 
   if (summary.keptBytes > maxBytes) {
-    kept.sort((a, b) => Number(b.isCopy) - Number(a.isCopy) || a.lastUsed - b.lastUsed);
+    kept.sort((a, b) => Number(b.quick) - Number(a.quick) || a.lastUsed - b.lastUsed);
     for (const clip of kept) {
       if (summary.keptBytes <= maxBytes) break;
       if (now - clip.lastUsed < CLIP_IN_USE_MS) continue;

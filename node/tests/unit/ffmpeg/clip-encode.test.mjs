@@ -553,3 +553,36 @@ describe('the audio track', () => {
     expect(() => buildOriginalArgs({ ...copy, audioTrack })).toThrow(/audio track/);
   });
 });
+
+describe('a clip that is sent while it is made (no output path)', () => {
+  const base = { videoPath: '/media/tv/A Show/Season 1/A Show.mkv' };
+  const GROWING = ['-max_muxing_queue_size', '9999', '-movflags', '+delay_moov+default_base_moof+frag_keyframe', '-frag_duration', '500000', '-f', 'mp4', 'pipe:1'];
+
+  it('is the same encode in a file that can be read as it grows, with a limit on threads', () => {
+    const clip = { ...base, start: 15, duration: 15, source: SDR, pipeline: 'none' };
+    const growing = buildTranscodeArgs(clip);
+    expect(growing.slice(-GROWING.length)).toEqual(GROWING);
+    expect(growing[growing.indexOf('-threads') + 1]).toMatch(/^([1-9]|1[0-6])$/);
+    expect(growing.indexOf('-threads')).toBeLessThan(growing.indexOf('-i')); // the decoder's
+    expect(growing[growing.indexOf('-x264-params') + 1]).toMatch(/^subme=1:threads=[1-8]:sync-lookahead=0$/);
+
+    const file = buildTranscodeArgs({ ...clip, outputPath: '/cache/x.part' });
+    const upTo = (args) => args.slice(args.indexOf('-ss'), args.indexOf('-x264-params'));
+    expect(upTo(growing)).toEqual(upTo(file));
+  });
+
+  it('is the same copy', () => {
+    const clip = { ...base, source: HDR10, plan: { seekTo: 14.25, length: 15.75 } };
+    const growing = buildOriginalArgs(clip);
+    const file = buildOriginalArgs({ ...clip, outputPath: '/cache/x.part' });
+    const upTo = (args) => args.slice(0, args.indexOf('-max_muxing_queue_size'));
+    expect(upTo(growing)).toEqual(upTo(file));
+    expect(growing.slice(-GROWING.length)).toEqual(GROWING);
+  });
+
+  it('can be refused a keyframe that a clip made ahead of time would take', () => {
+    const at = { start: 100, duration: 15, startTime: 0, keyframeTime: 94 };
+    expect(planOriginalCopy(at)).not.toBeNull();
+    expect(planOriginalCopy({ ...at, maxLead: 5 })).toBeNull();
+  });
+});

@@ -34,7 +34,7 @@ export const LOG_AREAS = [
     label: 'Video processing',
     categories: [
       'ffmpeg', 'ffprobe', 'mediaInfo', 'dolby-vision', 'chapter-generator', 'clip-encode', 'clip-cache', 'sprite', 'sprite-route',
-      'videoHandler', 'range-file',
+      'videoHandler', 'clip-file', 'range-file',
     ],
   },
   { id: 'captions', label: 'Captions', categories: ['caption-check', 'caption-config', 'caption-controller', 'captions-routes', 'whisper'] },
